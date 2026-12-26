@@ -250,14 +250,14 @@ test("another sheet opens at once when the answer to an entry does not come", as
 });
 
 /** Answers of the server that come `ms` later, as over a slow line. */
-async function slowLine(page: Page, ms: number): Promise<{ on: boolean }> {
-  const line = { on: false };
+async function slowLine(page: Page, ms: number): Promise<{ on: boolean; until?: Promise<void> }> {
+  const line: { on: boolean; until?: Promise<void> } = { on: false };
   await page.routeWebSocket(/\/ws\//, (client) => {
     const srv = client.connectToServer();
     let last = Promise.resolve();
     client.onMessage((m) => srv.send(m));
     srv.onMessage((m) => {
-      const wait = line.on ? new Promise((r) => setTimeout(r, ms)) : null;
+      const wait = line.until ?? (line.on ? new Promise((r) => setTimeout(r, ms)) : null);
       last = last.then(async () => { await wait; client.send(m); });
     });
   });
@@ -366,16 +366,41 @@ test("the list of workbooks opens once a formula is saved, and not over one that
   await expect(at(page)).toHaveText("A1");
   await goToCell(page, "B2");
   await page.keyboard.type("=1+");
-  line.on = true;
+  // The formula is sent when the menu opens. It is refused after the list was asked for, however slow that is.
+  let answer = () => {};
+  line.until = new Promise((r) => { answer = r; });
   await menuCommand(page, "File", "All workbooks");
+  line.until = undefined;
+  answer();
   await expect(problem(page)).toBeVisible();
   await expect(editor(page)).toHaveValue("=1+");
   expect(page.url()).toContain(`/w/${wb}`);
+  line.on = true;
   await editor(page).fill("=1+1");
   await menuCommand(page, "File", "All workbooks");
   await page.keyboard.type("x");
   await page.waitForURL((u) => !u.pathname.startsWith("/w/"));
   expect(await cell(ws, 0, 1, 1)).toBe("2");
+});
+
+test("a formula that is refused while the File menu is open is asked about when the list of workbooks is chosen", async ({ page }) => {
+  const wb = await server.createWorkbook("Asked"), ws = await server.connect(wb);
+  connected.push(ws);
+  await sheets("Calc")(ws);
+  await page.goto(`${server.url}/w/${wb}`);
+  await expect(at(page)).toHaveText("A1");
+  await goToCell(page, "B2");
+  await page.keyboard.type("=1+");
+  await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "File", exact: true }).click();
+  const note = page.getByRole("alert").filter({ hasText: "Calc!B2" });
+  await expect(note).toContainText("“=1+”");
+  await page.getByRole("menuitem", { name: "All workbooks" }).click();
+  const question = page.getByRole("alertdialog", { name: "Leave without this entry?" });
+  await expect(question).toContainText("“=1+” in Calc!B2 was not saved");
+  await question.getByRole("button", { name: "Cancel" }).click();
+  expect(page.url()).toContain(`/w/${wb}`);
+  await note.getByRole("button", { name: "Correct Calc!B2" }).click();
+  await expect(editor(page)).toHaveValue("=1+");
 });
 
 for (const typed of ["=", "=2*", "=SUM("]) {
