@@ -80,11 +80,13 @@ test("a field keeps its tick while the change is on its way, and the panel is re
   });
   const { ws, pivot } = await setUp(page), year = page.getByRole("checkbox", { name: "Use year" });
   await expect(year).toBeEnabled();
-  held.set("pivot_columns", []);
+  // The page hears of the first change before its answer is here: then the panel asks for the fields
+  // again. Heard of afterwards, nothing in the panel is other than it shows.
+  held.set("pivot_columns", []); held.set("pivot_set", []);
   await page.getByRole("checkbox", { name: "Use amount" }).check();
   await expect.poll(async () => (await pivot()).spec.values.length).toBe(1);
-  // The panel asks for the fields again after the first change.
   await expect.poll(() => held.get("pivot_columns")!.length).toBeGreaterThan(0);
+  go("pivot_set");
   await expect(page.locator('[data-place="values"] .pivot-chip')).toHaveCount(1);
   // Nor does the page hear of the change in another way.
   held.set("pivot_set", []); held.set("sheet_pivots", []);
