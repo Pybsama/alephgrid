@@ -1347,6 +1347,45 @@ async function trips(page: Page) {
     set: (value: string) => ws.call("edit", { view_id: view.view_id, edits: [{ row: 0, column: "city", value }] }) };
 }
 
+// The entry is saved, and the page still shows it as it was typed: the server has it in another way.
+for (const on of ["a table", "an ordinary sheet"]) for (const [first, second, stored] of on === "a table" ? [["2026-1-2", "2026-3-4", "2026-03-04"], ["7.50", "8.50", "8.5"]] : [["1/2/2026", "3/4/2026", "2026-03-04"], ["$5", "$6", "6"], ["50%", "60%", "0.6"]]) for (const theirs of [false, true])
+  test(`${second} over ${first} that is saved but not read again, on ${on}: ${theirs ? "somebody else's change of it stays" : "it is no change of somebody else"}`, async ({ page }) => {
+    const { ws, line } = await start(page, "Calc"), table = on === "a table";
+    let now = async () => String((await column(ws, "Calc"))[0]), other = () => put(ws, 0, 0, 0, "theirs");
+    if (table) {
+      const kind = first.includes("-") ? "DATE '2025-01-01'" : "1.5::DOUBLE";
+      await ws.call("create_table_from_query", { name: "sums", sql: `SELECT * FROM (VALUES (${kind}), (${kind})) v(x)` });
+      await tab(page, "sums").click();
+      await goToCell(page, "A2");
+      await expect(bar(page)).not.toHaveValue("");
+      const view = await ws.call("open_view", { spec: { table: "sums", sort: [], filters: [] } });
+      now = async () => String((await ws.call("fetch", { view_id: view.view_id, row_start: 0, row_count: 1, column_start: 0, column_count: 1 })).rows[0][0]);
+      other = () => ws.call("edit", { view_id: view.view_id, edits: [{ row: 0, column: "x", value: first.includes("-") ? "2020-01-01" : "9" }] });
+    }
+    // What the page reads after the entry comes only when the next one is made.
+    line.hold = table ? "fetch" : "sheet_fetch";
+    await page.keyboard.type(first);
+    await page.keyboard.press("Enter");
+    await expect.poll(() => line.done[table ? "edit" : "sheet_set"]).toBe(1);
+    await expect(page.getByText("Saved", { exact: true }).first()).toBeVisible();
+    if (theirs) await other();
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.type(second);
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(200);
+    line.release();
+    if (theirs) {
+      await expect(note(page).or(errors(page)).filter({ visible: true }).first()).toBeVisible();
+      await page.waitForTimeout(500);
+      expect(await now()).toMatch(/^(theirs|9|2020-01-01)/);
+      return;
+    }
+    await expect.poll(now).not.toMatch(/^(1\/2\/2026|2026-0?1-0?2|2025|1\.5|7\.5|\$?5|50%|0\.5)/);
+    await expect.poll(now).toMatch(new RegExp(`^(${second.replace("$", "\\$")}|${stored})`));
+    await expect(note(page)).toBeHidden();
+    await expect(errors(page)).toHaveCount(0);
+  });
+
 for (const ms of [0, 300]) {
   for (const on of ["a table", "an ordinary sheet"]) for (const way of ["typed over", "F2"]) test(`entries made over one that is refused are kept, not sent (${on}, ${way}, ${ms} ms)`, async ({ page }) => {
     let line: Line, theirs: () => Promise<unknown>, now: () => Promise<unknown>;

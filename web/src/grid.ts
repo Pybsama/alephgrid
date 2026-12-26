@@ -151,6 +151,9 @@ export interface NewRow { record?: number; refused?: boolean; after?: NewRow }
 export interface Began {
   lay?: { layout: number; at: number };
   table?: string; column?: string; record?: number; generation?: number; order?: string; added?: NewRow;
+  /** The entry of ours in an ordinary cell that was saved and not read since, when its text does not tell
+   *  what the server has now. */
+  over?: Write;
 }
 
 /** A key that writes a character. With AltGr some are written while Ctrl counts as down. */

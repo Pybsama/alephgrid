@@ -3782,7 +3782,13 @@ export class WorkbookScreen {
   private overWhat(r: number, c: number): GridEdit["over"] {
     const last = [this.model.last(r, c), ...[...this.filling].filter((p) => p.id === this.active?.id && p.area && areaContains(p.area, r, c)).map((p) => p.write)]
       .reduce((a, b) => (b && (!a || b.turn > a.turn) ? b : a), undefined);
-    return this.flipped && !this.model.at(c) && !(last && last.turn > this.flippedAt) ? "undo" : last;
+    return this.flipped && !this.model.at(c) && !(last && last.turn > this.flippedAt) ? "undo" : last ?? this.untold(r, c);
+  }
+  /** An entry of ours in an ordinary cell that is saved, but the server wrote it in another way and that
+   *  was not read yet. What a record is checked against is read as its column's kind. */
+  private untold(r: number, c: number): Write | undefined {
+    const w = this.model.at(c) ? undefined : this.model.cells.unread(r, c);
+    return w && told(w.text) === undefined ? w : undefined;
   }
   /** Whether what an edit of the cell starts from is known: it was read, or typed here, and no other
    *  change of ours that can cover it is on its way. */
@@ -3837,7 +3843,7 @@ export class WorkbookScreen {
   private showCells(edits: GridEdit[]): GridEdit[] {
     const { cells } = this.model;
     const held = edits.map((e): GridEdit => {
-      const over = this.overWhat(e.r, e.c), base = over ? undefined : e.base !== undefined ? e.base : this.model.base(e.r, e.c);
+      const over = this.overWhat(e.r, e.c) ?? (e.base === undefined ? e.began?.over : undefined), base = over ? undefined : e.base !== undefined ? e.base : this.model.base(e.r, e.c);
       const write: Write = { turn: nextTurn(), text: e.value ?? "", base, ...(over && over !== "undo" ? { over } : {}) };
       cells.patch(e.r, e.c, e.value ?? "", base === undefined ? undefined : String(base ?? ""), write);
       return { ...e, base, over, write };
@@ -3897,7 +3903,7 @@ export class WorkbookScreen {
   /** Where an edit that begins in a cell stands. */
   private began(r: number, c: number): Began {
     const area = this.model.at(c), lay = this.lay(this.active!.id, r);
-    if (!area) return { lay };
+    if (!area) return { lay, over: this.untold(r, c) };
     const record = area.isRecord(r) ? area.record(r - 1) ?? (this.overWhat(r, c) ? undefined : this.before(area, r, c)?.record) : undefined;
     const added = r > area.lastRow ? this.newRows(area).find((e) => e.r === r)?.added ?? {} : undefined;
     return { lay, table: area.name, column: area.column(c)?.name, record, generation: area.generation, order: area.order, added };

@@ -60,6 +60,14 @@ class OwnWrites<V> {
   waits(key: string): boolean { return !!this.map.get(key)?.sent.length; }
   /** The latest write of the cell, while it is on its way. */
   last(key: string): Write | undefined { const e = this.map.get(key); return e?.sent.length ? e.last : undefined; }
+  /** The write that was saved in the cell and is shown as it was typed, because the cell was not read since. */
+  unread(key: string, loadedAt: number | undefined): Write | undefined {
+    const e = this.map.get(key);
+    if (!e || e.sent.length || (loadedAt !== undefined && loadedAt >= e.until)) return undefined;
+    let w = e.last;
+    while (w && w.state !== "saved") w = w.over;
+    return w;
+  }
   /** The oldest write of each cell was answered. Blocks whose load started at `generation` or
    *  later show the ones that were saved. */
   answered(keys: string[], ok: boolean, generation: number): void {
@@ -555,6 +563,7 @@ export class SheetCache extends BlockCache<CellsBlock> {
   /** Whether an entry in the cell is still on its way, and the latest one that is. */
   pending(r: number, c: number): boolean { return this.own.waits(cellKey(r, c)); }
   last(r: number, c: number): Write | undefined { return this.own.last(cellKey(r, c)); }
+  unread(r: number, c: number): Write | undefined { return this.own.unread(cellKey(r, c), this.blockAt(r, c)?.loadedAt); }
   /** What was read for the cell, whatever this client wrote since. */
   loaded(r: number, c: number): string | undefined {
     const block = this.blockAt(r, c), cell = block?.rows[r % ROW_BLOCK]?.[c % COL_BLOCK];
