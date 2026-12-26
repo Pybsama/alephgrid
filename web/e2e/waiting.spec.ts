@@ -1,0 +1,348 @@
+// The person goes on at once after a command that moves rows, columns or their order. Whatever they do
+// before its answer ends as if they had waited for it, or it is said what was not entered.
+//
+// Every case is done twice, side by side: with a pause after the command, and with its answer on its way.
+// CI runs a part of the matrix; WAITING=all runs all of it.
+
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
+import { Server, goToCell, menuCommand, menuItem, type WsClient } from "./server";
+
+test.describe.configure({ mode: "parallel" });
+const server = new Server();
+test.beforeAll(async () => server.start());
+test.afterAll(async () => server.dispose());
+
+const ALL = process.env.WAITING === "all";
+/** The cells of the sheet and the selection. */
+type State = { cells: (string | null)[][]; at: string };
+type Late = { ms: number; out: boolean };
+type Look = { page: Page; ws: WsClient; line: { ms: number; out: number; at: number; before?: (op: string) => Promise<void>; after?: (op: string) => Promise<void> }; state: () => Promise<State>; said: () => Promise<string>; close: () => Promise<void> };
+
+async function look(context: BrowserContext, table: boolean): Promise<Look> {
+  const wb = await server.createWorkbook("Waiting"), ws = await server.connect(wb), page = await context.newPage(), line: Look["line"] = { ms: 0, out: 0, at: 0 };
+  await ws.call("sheet_create", { name: "Calc" });
+  if (table) await ws.call("create_table_from_query", { name: "towns", sql: "SELECT * FROM (VALUES (1, 'oslo', 'p'), (2, 'rome', 'q'), (3, 'bern', 'r'), (4, 'kiev', 's'), (5, 'lima', 't')) t(id, city, note) ORDER BY id" });
+  else for (const [r, row] of [["name", "n", "k"], ["d", "x3", "k1"], ["a", "x5", "k2"], ["e", "x1", "k3"], ["b", "x4", "k4"], ["c", "x2", "k5"]].entries())
+    await ws.call("sheet_set", { sheet: 0, inputs: row.map((value, column) => ({ row: r, column, value })) });
+  await page.addInitScript(() => {
+    try { localStorage.setItem("alephgrid-welcome-done", "1"); } catch { /* */ }
+    const said: string[] = [];
+    (window as unknown as { said: string[] }).said = said;
+    new MutationObserver(() => {
+      for (const e of document.querySelectorAll(".toast-text, .entry-refused, .grid-note")) { const t = e.textContent ?? ""; if (t && said.at(-1) !== t) said.push(t); }
+    }).observe(document, { childList: true, subtree: true, characterData: true });
+  });
+  await page.routeWebSocket(/\/ws\//, (client) => {
+    const srv = client.connectToServer();
+    let last = Promise.resolve(), gone = Promise.resolve();
+    client.onMessage((m) => {
+      const wait = line.out ? new Promise((r) => setTimeout(r, line.out)) : null;
+      line.at = Date.now();
+      const { op } = JSON.parse(String(m));
+      gone = gone.then(async () => { await wait; await line.before?.(op); srv.send(m); await line.after?.(op); });
+    });
+    srv.onMessage((m) => { const wait = line.ms ? new Promise((r) => setTimeout(r, line.ms)) : null; last = last.then(async () => { await wait; line.at = Date.now(); client.send(m); }); });
+  });
+  await page.goto(`${server.url}/w/${wb}`);
+  await expect(page.locator(".cell-ref")).toHaveText("A1");
+  if (table) await page.getByRole("tab", { name: "towns", exact: true }).click();
+  await goToCell(page, "B3");
+  await expect(page.locator(".formula-input")).toHaveValue(table ? "rome" : "x5");
+  await expect(page.locator(".grid-host[role=grid], [role=grid]").first()).toBeFocused();
+  const cells = async () => {
+    if (table) {
+      const { tables } = (await ws.call("sheets")).find((s) => s.name === "towns")!, { view } = tables![0];
+      const own = await ws.call("open_view", { spec: { table: "towns", sort: view.sort, filters: view.filters } });
+      const { rows } = await ws.call("fetch", { view_id: own.view_id, row_start: 0, row_count: 12, column_start: 0, column_count: 3 });
+      return rows.map((r) => [...r] as (string | null)[]);
+    }
+    const { rows } = await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 16, column_count: 7 });
+    return Array.from({ length: 16 }, (_, r) => Array.from({ length: 7 }, (_, c) => rows[r]?.[c]?.[0] ?? null));
+  };
+  return { page, ws, line, state: async () => ({ cells: await cells(), at: (await page.locator(".cell-ref").textContent()) ?? "" }),
+    said: () => page.evaluate(() => (window as unknown as { said: string[] }).said.join("\n")), close: async () => {
+      await page.close();
+      ws.close();
+      // There are hundreds of them in the whole matrix.
+      await server.api(`/api/workbooks/${wb}`, { method: "DELETE" });
+      await server.api(`/api/trash/${wb}`, { method: "DELETE" });
+    } };
+}
+
+const tool = (page: Page, name: string) => page.getByRole("toolbar", { name: "Workbook tools" }).getByRole("button", { name, exact: true });
+const pick = async (page: Page, name: RegExp) => (await menuItem(page, name)).first().press("Enter");
+const word = async (page: Page, text: string) => { await page.keyboard.type(text); await page.keyboard.press("Enter"); };
+const press = async (page: Page, ...keys: string[]) => { for (const k of keys) await page.keyboard.press(k); };
+const palette = async (page: Page, name: string) => { await press(page, "ControlOrMeta+Shift+k"); await page.getByRole("dialog", { name: "Commands" }).getByRole("combobox").fill(name); await press(page, "Enter"); };
+/** A dialog's button, pressed. It opens before anything is late. */
+const confirm = (page: Page, dialog: string, name: string) => page.getByRole("dialog", { name: dialog, exact: true }).getByRole("button", { name, exact: true });
+const box = async (page: Page, r: number, c: number): Promise<[number, number]> => {
+  const b = (await page.locator(".grid-host").first().boundingBox())!;
+  return [b.x + 90 + c * 104, b.y + 36 + r * 24];
+};
+
+/** `ready` is done while everything is quick; `go` is the command. */
+type Command = { table?: boolean; ready?: (l: Look) => Promise<void>; go: (page: Page, l: Look) => Promise<void> };
+const uncheck = async (page: Page, name: string) => { await page.getByRole("checkbox", { name: new RegExp(`^${name}\\b`) }).uncheck(); };
+const settled = (page: Page) => page.waitForTimeout(700);
+const COMMANDS: Record<string, Command> = {
+  "Insert row above": { go: (page) => menuCommand(page, "Insert", /[Rr]ow.* above/) },
+  "Insert column left": { go: (page) => menuCommand(page, "Insert", /[Cc]olumn.* left/) },
+  "Delete row": { ready: async ({ page }) => { await press(page, "Shift+F10"); await menuItem(page, /^Delete row/); }, go: (page) => pick(page, /^Delete row/) },
+  "Sort Z to A in the toolbar": { ready: async ({ page }) => { await tool(page, "Sort").click(); await menuItem(page, /Z to A|Z → A/); }, go: (page) => pick(page, /Z to A|Z → A/) },
+  "Sort…": { ready: async ({ page }) => { await menuCommand(page, "Data", "Sort…"); await expect(confirm(page, "Sort", "Sort")).toBeVisible(); }, go: (page) => confirm(page, "Sort", "Sort").click() },
+  "Insert cells…": { ready: async ({ page }) => { await menuCommand(page, "Edit", "Insert cells…"); await expect(confirm(page, "Insert cells", "Insert")).toBeVisible(); }, go: (page) => press(page, "Enter") },
+  "Delete cells…": { ready: async ({ page }) => { await menuCommand(page, "Edit", "Delete cells…"); await expect(confirm(page, "Delete cells", "Delete")).toBeVisible(); }, go: (page) => confirm(page, "Delete cells", "Delete").click() },
+  "Subtotals…": { ready: async ({ page }) => { await menuCommand(page, "Data", "Subtotals…"); await expect(confirm(page, "Subtotals", "Add subtotals")).toBeVisible(); }, go: (page) => confirm(page, "Subtotals", "Add subtotals").click() },
+  "Hide row": { go: (page) => palette(page, "Hide rows") },
+  "Group rows": { go: (page) => palette(page, "Group rows or columns") },
+  "Fold in the command palette": {
+    ready: async ({ page, ws }) => { await ws.call("sheet_group", { sheet: 0, axis: "rows", start: 1, count: 2, on: true }); await expect(page.locator(".outline-fold")).toHaveCount(1); await settled(page); },
+    go: (page) => palette(page, "Fold group"),
+  },
+  "a filter by value": {
+    ready: async ({ page }) => { await press(page, "ControlOrMeta+Shift+l"); await uncheck(page, "x3"); },
+    go: (page) => page.getByRole("button", { name: "Apply", exact: true }).click(),
+  },
+  "a sort in the filter": { ready: async ({ page }) => { await press(page, "ControlOrMeta+Shift+l"); await expect(page.getByRole("button", { name: "Apply", exact: true })).toBeVisible(); await settled(page); }, go: (page) => page.getByRole("button", { name: /Z to A|Z → A|Largest/ }).first().click() },
+  "Undo of an insert": { ready: async ({ page }) => { await menuCommand(page, "Insert", /[Rr]ow.* above/); await settled(page); }, go: (page) => tool(page, "Undo").click() },
+  "Insert table rows above": { table: true, go: (page) => menuCommand(page, "Edit", "Insert table rows above") },
+  "Delete table rows": { table: true, go: (page) => menuCommand(page, "Edit", "Delete table rows") },
+  "a sort at the column's name": { table: true, ready: async ({ page }) => { await goToCell(page, "B1"); await press(page, "Shift+F10"); await menuItem(page, /Z to A|Z → A/); }, go: (page) => pick(page, /Z to A|Z → A/) },
+  "a table's sort in the toolbar": { table: true, ready: async ({ page }) => { await tool(page, "Sort").click(); await menuItem(page, /^city: .*Z.*A/); }, go: (page) => pick(page, /^city: .*Z.*A/) },
+  "a filter at the column's name": {
+    table: true,
+    ready: async ({ page }) => { await goToCell(page, "B1"); await press(page, "Alt+ArrowDown"); await uncheck(page, "oslo"); },
+    go: (page) => page.getByRole("button", { name: "Apply", exact: true }).click(),
+  },
+};
+
+/** What the person does next, and the words of it. `again`: the command once more. */
+type Next = { words: string[]; go: (page: Page, again: () => Promise<void>) => Promise<void> };
+const NEXT: Record<string, Next> = {
+  "two words": { words: ["aaa", "bbb"], go: async (page) => { await word(page, "aaa"); await word(page, "bbb"); } },
+  "ArrowLeft in a word": { words: ["abXc"], go: async (page) => { await page.keyboard.type("abc"); await press(page, "ArrowLeft"); await word(page, "X"); } },
+  "Home in a word": { words: ["Xabc"], go: async (page) => { await page.keyboard.type("abc"); await press(page, "Home"); await word(page, "X"); } },
+  "Alt+Backspace": { words: ["one X"], go: async (page) => { await page.keyboard.type("one two"); await press(page, process.platform === "darwin" ? "Alt+Backspace" : "Control+Backspace"); await word(page, "X"); } },
+  "Mod+A in a word": { words: ["X"], go: async (page) => { await page.keyboard.type("abc"); await press(page, "ControlOrMeta+a"); await word(page, "X"); } },
+  "Mod+Z in a word": { words: ["abcX"], go: async (page) => { await page.keyboard.type("abc"); await press(page, "ControlOrMeta+z"); await word(page, "X"); } },
+  "Shift and arrows, Delete and End": { words: ["aYcZ"], go: async (page) => { await page.keyboard.type("abbc"); await press(page, "ArrowLeft", "Shift+ArrowLeft", "Shift+ArrowLeft"); await page.keyboard.type("Yq"); await press(page, "ArrowLeft", "Delete", "End"); await word(page, "Z"); } },
+  "a word, then Undo in the toolbar": { words: ["aaa"], go: async (page) => { await word(page, "aaa"); await tool(page, "Undo").click(); } },
+  "a word, then Sort in the toolbar": { words: ["aaa"], go: async (page) => { await word(page, "aaa"); await tool(page, "Sort").click(); await pick(page, /^(city: )?.*A (to|→) Z/); } },
+  "a word, the command again and a word": { words: ["aaa", "bbb"], go: async (page, again) => { await word(page, "aaa"); await again(); await word(page, "bbb"); } },
+  "four words at 120 ms a key": { words: ["w1", "w2", "w3", "w4"], go: async (page) => { for (const w of ["w1", "w2", "w3", "w4"]) { await page.keyboard.type(w, { delay: 120 }); await page.keyboard.press("Enter"); await page.waitForTimeout(120); } } },
+  "an arrow, then a word": { words: ["aaa"], go: async (page) => { await press(page, "ArrowDown", "ArrowRight"); await word(page, "aaa"); } },
+};
+
+const same = (a: State, b: State) => JSON.stringify(a) === JSON.stringify(b);
+const lateness = (l: Look, late: Late) => { l.line[late.out ? "out" : "ms"] = late.ms; };
+
+/** Whether `got` is what waiting gave, or each word that is missing was named and nothing else is other. */
+function verdict(got: State, waited: State, base: State, words: string[], said: string): string | null {
+  if (same(got, waited)) return null;
+  const has = (s: State, w: string) => s.cells.some((r) => r.includes(w)), lost = words.filter((w) => has(waited, w) && !has(got, w));
+  const unnamed = lost.filter((w) => !said.split("\n").some((m) => /not (entered|saved)/.test(m) && m.includes(w)));
+  if (unnamed.length) return `lost without a word: ${unnamed.join(", ")}`;
+  if (!lost.length && !/not (entered|carried out|saved)/.test(said)) return "other cells or another selection, and no message";
+  const rows = Math.max(got.cells.length, waited.cells.length, base.cells.length);
+  for (let r = 0; r < rows; r++) for (let c = 0; c < 7; c++) {
+    const g = got.cells[r]?.[c] ?? null, w = waited.cells[r]?.[c] ?? null, b = base.cells[r]?.[c] ?? null;
+    if (g !== w && g !== b) return `cell ${r + 1},${c + 1} holds ${g}`;
+  }
+  return null;
+}
+
+/** The state once the page and the server have nothing more to tell each other. */
+async function atRest(l: Look): Promise<State> {
+  const end = Date.now() + 15_000;
+  await l.page.waitForTimeout(300);
+  while (Date.now() < end && Date.now() - l.line.at < 900 + l.line.ms + l.line.out) await l.page.waitForTimeout(50);
+  return l.state();
+}
+
+async function run(l: Look, command: Command, next: Next, late: Late | null): Promise<{ base: State; end: State }> {
+  const again = async () => { await command.ready?.(l); await command.go(l.page, l); };
+  await command.ready?.(l);
+  if (late) lateness(l, late);
+  await command.go(l.page, l);
+  if (!late) await l.page.waitForTimeout(2500);
+  const base = await l.state();
+  await next.go(l.page, async () => { await again(); if (!late) await l.page.waitForTimeout(2500); });
+  if (!late) await l.page.waitForTimeout(1200);
+  return { base, end: await l.state() };
+}
+
+async function compare(context: BrowserContext, command: Command, next: Next, lates: Late[]): Promise<void> {
+  const waited = await look(context, !!command.table);
+  const first = run(waited, command, next, null);
+  const looks: Look[] = [];
+  for (const _ of lates) looks.push(await look(context, !!command.table));
+  const { base, end } = await first;
+  for (const [i, late] of lates.entries()) {
+    const l = looks[i], how = `${late.ms} ms ${late.out ? "to" : "from"} the server`;
+    await l.page.bringToFront();
+    await run(l, command, next, late);
+    const got = await atRest(l);
+    const said = await l.said();
+    expect(verdict(got, end, base, next.words, said), `${how}\nsaid: ${said}\ngot: ${JSON.stringify(got)}\nwaited: ${JSON.stringify(end)}`).toBeNull();
+    if (process.env.LOGS && !same(got, end)) console.log(`given up, ${how}: ${said.split("\n").at(-1)}`);
+    await l.close();
+  }
+  await waited.close();
+}
+
+const LATES: Late[] = ALL ? [{ ms: 0, out: false }, { ms: 150, out: false }, { ms: 150, out: true }, { ms: 600, out: false }, { ms: 600, out: true }] : [{ ms: 150, out: false }, { ms: 400, out: true }];
+
+for (const [what, command] of Object.entries(COMMANDS)) for (const [then, next] of Object.entries(NEXT)) {
+  // Every command with two words, and every next step after one command of a sheet and one of a table.
+  const inCI = then === "two words" || what === "Insert row above" || (what === "Insert table rows above" && /again|toolbar/.test(then)) || (/^Fold/.test(what) && /four/.test(then));
+  // The value that is filtered out is not in the list a second time.
+  if (/^a filter/.test(what) && /again/.test(then)) continue;
+  if (!ALL && !inCI) continue;
+  test(`${what}, then ${then}: as after waiting`, async ({ context }) => { await compare(context, command, next, LATES); });
+}
+
+/** The value that a press at row `r` of column B shows, and the word typed after it. */
+for (const [what, command] of Object.entries(COMMANDS)) for (const clicks of [1, 2]) {
+  if (!ALL && !["Insert row above", "Insert table rows above", "Delete row", "a table's sort in the toolbar"].includes(what)) continue;
+  test(`${what}, then ${clicks === 1 ? "a press" : "a double press"} on another cell and a word: in the record that was seen`, async ({ context }) => {
+    for (const [late, gap] of [[{ ms: 0, out: false }, 0], [{ ms: 150, out: false }, 0], [{ ms: 400, out: true }, 50], ...(ALL ? [[{ ms: 400, out: false }, 300]] as [Late, number][] : [])] as [Late, number][]) {
+      const l = await look(context, !!command.table), { page } = l;
+      await page.bringToFront();
+      await command.ready?.(l);
+      lateness(l, late);
+      await command.go(page, l);
+      await page.waitForTimeout(gap);
+      const [x, y] = await box(page, 4, 1);
+      if (clicks === 1) await page.mouse.click(x, y); else await page.mouse.dblclick(x, y);
+      // What the page shows there at the press.
+      const seen = await page.evaluate(() => document.querySelector<HTMLInputElement>(".grid-editor:not([style*='none'])")?.value || document.querySelector<HTMLInputElement>(".formula-input")!.value);
+      await word(page, "zz");
+      l.line.ms = l.line.out = 0;
+      const end = await atRest(l);
+      const said = await l.said(), all = ["x1", "x2", "x3", "x4", "x5", "oslo", "rome", "bern", "kiev", "lima"].filter((v) => seen.includes(v));
+      const missing = (command.table ? ["oslo", "rome", "bern", "kiev", "lima"] : ["x1", "x2", "x3", "x4", "x5"]).filter((v) => !end.cells.flat().includes(v));
+      const why = `${late.ms} ms, seen: ${seen}\nsaid: ${said}\n${JSON.stringify(end)}`;
+      const gone = /Delete/.test(what) ? 1 : 0;
+      // A double press opens the cell with what it holds.
+      const written = end.cells.flat().filter((v) => String(v).endsWith("zz"));
+      if (written.length) {
+        expect(written, why).toEqual([clicks === 1 ? "zz" : `${all[0]}zz`]);
+        expect(missing.filter((v) => !all.includes(v)).length, why).toBeLessThanOrEqual(gone);
+        if (!gone) expect(missing, why).toEqual(all);
+      } else {
+        expect(said, why).toMatch(/zz/);
+        expect(missing.length, why).toBeLessThanOrEqual(gone);
+      }
+      await l.close();
+    }
+  });
+}
+
+// What waits is for cells that are not there as the person thinks: it is entered nowhere, and that is said.
+for (const table of [false, true]) for (const way of ["inserts a row above", "deletes the row above"]) for (const when of ["before ours arrives", "before our answer is here"]) {
+  if (table && /inserts/.test(way)) continue;
+  test(`somebody else ${way} of a ${table ? "table" : "sheet"} ${when}: the words that wait are entered nowhere, and named`, async ({ context }) => {
+    const l = await look(context, table), { page, ws, line } = l, op = table ? "insert_rows" : "sheet_insert_rows";
+    let once = true;
+    const change = async (sent: string) => {
+      if (sent !== op || !once) return;
+      once = false;
+      if (!table) { const { layout } = (await ws.call("sheets"))[0]; await ws.call(/inserts/.test(way) ? "sheet_insert_rows" : "sheet_delete_rows", { sheet: 0, at: 1, count: 1, layout }); return; }
+      const own = await ws.call("open_view", { spec: { table: "towns", sort: [], filters: [] } });
+      await ws.call("delete_rows", { view_id: own.view_id, start: 0, count: 1 });
+    };
+    line[when === "before ours arrives" ? "before" : "after"] = async (sent) => { if (when !== "before ours arrives") await new Promise((r) => setTimeout(r, 100)); await change(sent); };
+    line.ms = 700;
+    await menuCommand(page, table ? "Edit" : "Insert", table ? "Insert table rows above" : /[Rr]ow.* above/);
+    await word(page, "aaa"); await word(page, "bbb");
+    await atRest(l);
+    line.ms = 0;
+    const end = await atRest(l), said = await l.said(), all = end.cells.flat();
+    expect(all, said).not.toContain("aaa");
+    expect(all, said).not.toContain("bbb");
+    expect(said).toMatch(/“aaa bbb” was not entered/);
+    // Nothing that was there is gone but what the other person deleted.
+    const missing = (table ? ["oslo", "rome", "bern", "kiev", "lima"] : ["x1", "x2", "x3", "x4", "x5"]).filter((v) => !all.includes(v));
+    expect(missing).toEqual(/deletes/.test(way) ? [table ? "oslo" : "x3"] : []);
+    // The keys are for the cells again.
+    await word(page, "next");
+    await expect.poll(async () => (await l.state()).cells.flat()).toContain("next");
+    await l.close();
+  });
+}
+
+for (const [out, on, one, two] of [["x5", "B3", "B4", "B5"], ["x5", "B2", "B2", "B4"], ["x2", "B6", "B7", "B8"]] as const)
+  test(`after ${out} is filtered out with ${on} selected, the words go to rows that are shown`, async ({ context }) => {
+    for (const late of [{ ms: 0, out: false }, { ms: 150, out: true }]) {
+      const l = await look(context, false), { page } = l;
+      await goToCell(page, on);
+      await press(page, "ControlOrMeta+Shift+l");
+      await uncheck(page, out);
+      lateness(l, late);
+      await page.getByRole("button", { name: "Apply", exact: true }).click();
+      await atRest(l);
+      await expect(page.locator(".cell-ref")).toHaveText(one);
+      await word(page, "aaa");
+      await word(page, "bbb");
+      const { cells } = await atRest(l), at = (ref: string) => cells[Number(ref.slice(1)) - 1][1];
+      expect(cells[0]).toEqual(["name", "n", "k", null, null, null, null]);
+      expect(cells.flat()).toContain(out);
+      expect([at(one), at(two)]).toEqual(["aaa", "bbb"]);
+      await l.close();
+    }
+  });
+
+test("after a sort in the filter with one cell selected, it is still the one that is selected", async ({ context }) => {
+  const l = await look(context, false), { page } = l;
+  await COMMANDS["a sort in the filter"].ready!(l);
+  await COMMANDS["a sort in the filter"].go(page, l);
+  await atRest(l);
+  await expect(page.locator(".cell-ref")).toHaveText("B3");
+  await word(page, "word");
+  const { cells } = await atRest(l);
+  expect(cells[0].slice(0, 3)).toEqual(["name", "n", "k"]);
+  expect(cells[2][1]).toBe("word");
+  await l.close();
+});
+
+test("that keys wait is shown with their text and told once, and a right click elsewhere waits for its turn", async ({ context }) => {
+  const l = await look(context, false), { page, line } = l;
+  line.ms = 1500;
+  await page.evaluate(() => {
+    const told: string[] = [];
+    (window as unknown as { told: string[] }).told = told;
+    for (const e of document.querySelectorAll("[role=status]")) new MutationObserver(() => { if (e.textContent) told.push(e.textContent); }).observe(e, { childList: true, characterData: true, subtree: true });
+  });
+  await menuCommand(page, "Insert", /[Rr]ow.* above/);
+  await page.keyboard.type("wo", { delay: 60 });
+  await expect(page.locator(".busy")).toHaveText("What you type is entered when the rows are there: “wo”");
+  await page.keyboard.type("rd", { delay: 60 });
+  await expect(page.locator(".busy")).toHaveText("What you type is entered when the rows are there: “word”");
+  const [x, y] = await box(page, 5, 1);
+  await page.mouse.click(x, y, { button: "right" });
+  await expect(page.locator(".toast")).toContainText("Try again when they are there.");
+  await expect(page.locator(".menu")).toHaveCount(0);
+  await expect(page.locator(".grid-editor")).toHaveValue("word");
+  await expect(page.locator(".busy")).toBeHidden();
+  const told = await page.evaluate(() => (window as unknown as { told: string[] }).told);
+  expect(told.filter((t) => /What you type is entered/.test(t))).toEqual(["What you type is entered when the rows are there."]);
+  await press(page, "Enter");
+  expect((await atRest(l)).cells[2][1]).toBe("word");
+  await l.close();
+});
+
+test("a dialog that moves cells is gone at once, and says why when it was refused", async ({ context }) => {
+  const l = await look(context, false), { page, ws, line } = l;
+  await COMMANDS["Insert cells…"].ready!(l);
+  let once = true;
+  line.before = async (op) => { if (op !== "sheet_shift_cells" || !once) return; once = false; await ws.call("sheet_insert_rows", { sheet: 0, at: 1, count: 1, layout: (await ws.call("sheets"))[0].layout }); };
+  line.ms = 500;
+  await press(page, "Enter");
+  await expect(page.getByRole("dialog")).toHaveCount(0, { timeout: 400 });
+  await word(page, "aaa");
+  const { cells } = await atRest(l), said = await l.said();
+  expect(cells.flat()).not.toContain("aaa");
+  expect(said).toMatch(/“aaa” was not entered/);
+  await l.close();
+});

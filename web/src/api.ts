@@ -414,6 +414,8 @@ export class Rpc {
   readonly ours = new Set<number>();
   /** Revisions announced so far; a skip makes the client refresh (see `RevisionTracker`). */
   readonly revisions = new RevisionTracker();
+  /** How many changes of this page were refused or lost, and why the last one was. */
+  refused = { count: 0, why: "" };
   /** The revision the workbook was at when this connection began. */
   greeting = 0;
   private greeted = false;
@@ -451,6 +453,7 @@ export class Rpc {
   /** A change was given up without being saved (the connection did not come back in time). */
   private lose(p: Pending, message: string): void {
     this.lostChange = true;
+    this.refused = { count: this.refused.count + 1, why: message };
     p.reject(new RpcError(message, "unavailable"));
   }
   /** Called after a reconnect so views can be reopened; kept changes are resent once it settles. */
@@ -714,6 +717,7 @@ export class Rpc {
     // The sheet is named by its place, where another one can stand by now (a copy put before it).
     const err = new RpcError(msg.error.replace(/^(rows, columns or cells of )sheet ".*"( were inserted, deleted or moved)/, "$1the sheet$2"), msg.code);
     err.moved = !!msg.moved;
+    if (p.mutation) this.refused = { count: this.refused.count + 1, why: err.message };
     p.reject(err);
   }
 }

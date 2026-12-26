@@ -135,16 +135,13 @@ export class CellTools {
     // The cells of a table's rows go with their rows.
     const over = host.over(s.c0, s.c1);
     if (over) { void host.tableRows(what, over); return; }
-    const run = async (c: ShiftChoice): Promise<string | null> => {
-      if (c === "rows" || c === "columns") { await lines(c); host.focus(); return null; }
+    const run = (c: ShiftChoice): string | null => {
+      if (c === "rows" || c === "columns") { void lines(c); return null; }
       const layout = host.layout(sheet, s.r0, s.r1);
       if (layout === null) return "The sheet changed meanwhile. Look at it and try again.";
-      try { await host.rpc.call("sheet_shift_cells", { sheet, area: areaOf(s), how: c, layout }); } catch (e) {
-        if ((e as { code?: string }).code === "conflict") { await host.conflict(e); return null; }
-        return (e as Error).message;
-      }
-      void host.rearranging(() => host.refresh());
-      host.focus();
+      void host.rearranging(async () => {
+        try { await host.rpc.call("sheet_shift_cells", { sheet, area: areaOf(s), how: c, layout }); await host.refresh(); } catch (e) { await host.conflict(e); }
+      });
       return null;
     };
     // A block that is wide moves the shorter way.
@@ -173,7 +170,7 @@ export class CellTools {
         apply: async (by) => {
           const twice = by.find((k, i) => by.findIndex((x) => x.column === k.column) !== i);
           if (twice) return `${names[twice.column]} is there twice. A column sorts a Table once.`;
-          await host.setView(table, { sort: by.map((k) => ({ column: names[k.column], desc: !!k.desc })), filters });
+          void host.setView(table, { sort: by.map((k) => ({ column: names[k.column], desc: !!k.desc })), filters });
           return null;
         },
       });
@@ -204,10 +201,11 @@ export class CellTools {
       apply: async (by, header) => {
         const layout = host.layout(sheet, area.row, area.row + area.rows - 1);
         if (layout === null) return "The sheet changed meanwhile. Look at it and try again.";
-        try { await host.rpc.call("sheet_sort", { sheet, area, by, header, layout }); } catch (e) { return (e as Error).message; }
+        // Refused, it is still what the dialog starts from next time.
         this.last = { sheet, key, by, header };
-        void host.rearranging(() => host.refresh());
-        host.focus();
+        void host.rearranging(async () => {
+          try { await host.rpc.call("sheet_sort", { sheet, area, by, header, layout }); await host.refresh(); } catch (e) { await host.conflict(e); }
+        });
         return null;
       },
     });
@@ -219,7 +217,9 @@ export class CellTools {
     const choice = (on: "fill" | "text") => (color: string | null): ColorChoice => ({
       of: on === "fill" ? "Cell color" : "Text color", color, on: now?.on === on && (now.color ?? null) === color,
       filter: async () => {
-        try { await filtered({ on, color }, await host.rpc.call("sheet_filter", { ...at, color: { on, color } })); } catch (e) { toastError(e); }
+        await host.rearranging(async () => {
+          try { await filtered({ on, color }, await host.rpc.call("sheet_filter", { ...at, color: { on, color } })); } catch (e) { toastError(e); }
+        });
       },
       sort: async (last) => {
         const layout = host.layout(at.sheet, at.area.row, at.area.row + at.area.rows - 1);

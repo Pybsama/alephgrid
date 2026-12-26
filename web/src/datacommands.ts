@@ -33,17 +33,21 @@ export async function subtotalsDialog(host: SheetHost): Promise<void> {
     columns.replaceChildren(...boxes.map((b) => b.node));
   };
   range.addEventListener("change", lay); header.input.addEventListener("change", lay); lay();
+  // Rows come and go: the dialog is gone at once, and the next keys are for the cells as they are then.
+  const moved = <T>(sent: () => void, work: () => Promise<T>) => {
+    const made = host.moving(async () => { const out = await work(); await host.changed(); return out; });
+    sent();
+    return made;
+  };
   toolDialog(host, "Subtotals", "Adds a total under each group of rows and a grand total at the end, with groups that fold.", "Add subtotals", [
     cellsField(host, "Range", range), header.node, el("div", { class: "field-row" }, field("At each change in", by), field("Function", combine)),
     el("div", { class: "field" }, el("span", { id: `totals-${lists}` }, "Total these columns"), columns), sort.node, replace.node,
-  ], async () => {
+  ], async (sent) => {
     const area = areaHere(host, range);
-    const made = await host.rpc.call("sheet_subtotals", { sheet, plan: { area, header: header.input.checked, by: Number(by.value), columns: boxes.flatMap((b, i) => (b.input.checked ? [i] : [])), combine: combine.value as Combine, sort: sort.input.checked, replace: replace.input.checked } });
-    await host.changed();
+    const made = await moved(sent, () => host.rpc.call("sheet_subtotals", { sheet, plan: { area, header: header.input.checked, by: Number(by.value), columns: boxes.flatMap((b, i) => (b.input.checked ? [i] : [])), combine: combine.value as Combine, sort: sort.input.checked, replace: replace.input.checked } }));
     return `${rowsText(made.rows)} of totals added`;
-  }, { label: "Remove subtotals", run: async () => {
-    const made = await host.rpc.call("sheet_subtotals_remove", { sheet, area: areaHere(host, range) });
-    await host.changed();
+  }, { label: "Remove subtotals", run: async (sent) => {
+    const area = areaHere(host, range), made = await moved(sent, () => host.rpc.call("sheet_subtotals_remove", { sheet, area }));
     return `${rowsText(made.rows)} of totals removed`;
   } });
   by.focus();

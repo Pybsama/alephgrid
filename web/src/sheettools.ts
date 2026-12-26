@@ -6,7 +6,7 @@ import { icon } from "./icons";
 import { parseAddress, quoteSheet } from "./names";
 import type { CellArea, CellSpot, SheetInfo } from "./protocol";
 import { areaText } from "./shell/rulespanel";
-import { busy, dialogParts, el, FieldError, formErrors, isBusy, openModal, toast, withPick, type FormErrors, type ToastAction } from "./ui";
+import { busy, dialogParts, el, FieldError, formErrors, isBusy, openModal, toast, toastError, withPick, type FormErrors, type ToastAction } from "./ui";
 
 export interface SheetHost {
   rpc: Rpc;
@@ -23,6 +23,8 @@ export interface SheetHost {
   like(at: CellSpot, n: number): string;
   /** Read the open sheet again, with its sizes and groups. */
   changed(): Promise<void>;
+  /** Do `work`, which moves rows or columns: what the person does meanwhile waits for it. */
+  moving<T>(work: () => Promise<T>): Promise<T>;
   /** Show a sheet that was just made. */
   open(sheet: SheetInfo): Promise<void>;
   select(area: CellArea): void;
@@ -131,20 +133,21 @@ export interface ToolDialog { form: HTMLFormElement; errors: FormErrors; close()
 
 /** A dialog with one main action. `run` answers with what was done, which a toast says with an
  *  Undo; a refusal stays in the dialog. `other` is a second action at the left of the foot. */
-export function toolDialog(host: SheetHost, title: string, lede: string, submitLabel: string, body: (HTMLElement | null)[], run: () => Promise<string | null>,
-  other?: { label: string; run: () => Promise<string | null> }): ToolDialog {
+export function toolDialog(host: SheetHost, title: string, lede: string, submitLabel: string, body: (HTMLElement | null)[], run: (sent: () => void) => Promise<string | null>,
+  other?: { label: string; run: (sent: () => void) => Promise<string | null> }): ToolDialog {
   const error = el("div", { class: "dialog-error", role: "alert" });
   const submit = el("button", { type: "submit", class: "btn btn-primary" }, submitLabel);
-  const act = async (go: () => Promise<string | null>) => {
+  const act = async (go: typeof run) => {
     if (isBusy(submit)) return;
     errors.clear();
     const free = [submit, ...(more ? [more] : [])].map(busy);
+    let open = true;
+    const close = () => { if (open) { open = false; modal.close(); host.focus(); } };
     try {
-      const said = await go();
-      modal.close();
-      host.focus();
+      const said = await go(close);
+      close();
       if (said) toast(said, "success", 5000, host.back());
-    } catch (x) { free.forEach((f) => f()); errors.show(x); }
+    } catch (x) { free.forEach((f) => f()); if (open) errors.show(x); else toastError(x); }
   };
   const more = other ? button(other.label, () => void act(other.run), "sheet-dialog-other") : null;
   const form = el("form", { class: "dialog sheet-dialog", onsubmit: (e: Event) => { e.preventDefault(); void act(run); } },

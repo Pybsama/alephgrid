@@ -384,9 +384,24 @@ review did not cover the whole code.
   cell. The button kept the keyboard: the text was lost, and Enter pressed the button again. With the
   keys you stay on the toolbar, and Escape still leads from a menu back to its button.
 - A word typed right after a sort or a filter chosen at a column's name no longer renames the column.
-- What you type right after you insert, delete, hide, sort, filter or group rows or columns, or undo, waits
-  until the rows are there. Then it goes into the cell that is selected. Before, it could replace a value in
-  the old row, get lost under the next word, or be refused as changed by somebody else.
+- What you do right after you insert, delete, hide, sort, filter or group rows or columns, or undo, waits
+  until the rows are there: keys, a paste, and buttons of the toolbar and the menu bar. It is then done in
+  its order, in the cell that is selected. A line shows the text meanwhile, and screen readers say once that
+  it waits. Before, what you typed could replace a value in the old row, get lost under the next word, or be
+  refused as changed by somebody else.
+- When such a command is refused, or somebody else moves rows or columns at the same moment, what you typed
+  after it is entered nowhere, and a message names the text. So is a text with a key that cannot be kept,
+  such as an undo inside the word.
+- A cell that you press while rows are being moved is the one you see. What you type then goes into that
+  record or cell, or is kept in the note.
+- *Insert cells…*, *Delete cells…*, *Sort…* and *Subtotals…* close as soon as you confirm them. Keys that you
+  typed next went into the closing dialog. If the change is refused, a message says why.
+- Enter and Tab go past hidden rows and columns at once. After a filter, the second word could go into a row
+  that was hidden.
+- A filter or a sort from the filter of ordinary cells leaves the cell selected that was selected before, or
+  the nearest one that is shown. It selected the whole range, and the next word replaced the heading.
+- An amount or a percentage that you type over right after you entered it is no longer refused as changed by
+  somebody else.
 - A sort of ordinary cells leaves your selection as it was. The whole block was selected, and the next word
   replaced its first cell.
 - A sort in the filter of ordinary cells sorts whole rows. By any column but the first of the range, the cells

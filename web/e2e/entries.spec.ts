@@ -683,7 +683,7 @@ test("keys that wait for inserted rows are corrected, given up at a press on ano
   await page.keyboard.type("rd");
   await page.keyboard.press("Tab");
   await page.keyboard.type("two");
-  await expect(page.locator(".busy")).toHaveText("What you type is entered when the rows are there…");
+  await expect(page.locator(".busy")).toHaveText("What you type is entered when the rows are there: “word two”");
   go();
   await expect(editor(page)).toHaveValue("two");
   await expect(at(page)).toHaveText("C2");

@@ -130,7 +130,7 @@ const ROWS_MOVED = "The rows changed while you were working; they are being refr
 const MOVED = "rows, columns or cells of the sheet were added, deleted or moved before it was saved.";
 /** Cells of a table by row and column name, with the record each one belongs to. */
 type ShownCells = Map<string, { record: number; value: CellValue }>;
-const KEEPING = "What you type is entered when the rows are there…";
+const KEEPING = "What you type is entered when the rows are there";
 const SHIFTED = "rows or columns were added, deleted or moved while you were typing.";
 const ROW_LOST = "the row typed above it was not saved.";
 const ROW_SAME = "the entry made just before it in the same new row was not saved.";
@@ -564,6 +564,7 @@ export class WorkbookScreen {
     text: (r, c) => this.model.cells.cell(r, c)?.[0] ?? "",
     like: (at, n) => writtenLike(this.model.cells.cell(at.row, at.column)?.[0] ?? "", n),
     changed: async () => { await this.rearranging(() => Promise.all([this.refreshSheet(), this.loadSheetLayout()])); },
+    moving: (work) => this.rearranging(work),
     open: async (sheet) => { await this.loadItems(); await this.chooseSheet(sheet.index); },
     select: (a) => this.grid.select({ r: a.row, c: a.column }, { r: a.row + a.rows - 1, c: a.column + a.columns - 1 }),
     pick: (label, start, one) => this.pickCells(label, start, one),
@@ -968,12 +969,12 @@ export class WorkbookScreen {
         region: (at) => self.sheetRegion(at),
         began: ({ r, c }) => self.began(r, c),
         copying: () => self.copying > 0,
-        keeping: (on) => {
-          clearTimeout(self.keepingTimer);
-          if (on) self.keepingTimer = window.setTimeout(() => { if (self.busyEl.hidden) self.busy(KEEPING); }, 150);
-          else if (self.busyEl.textContent === KEEPING) self.busy(null);
+        keeping: (text) => self.keepingKeys(text),
+        notEntered: (text, commands, why) => {
+          const lost = text ? `“${text}” was not entered${commands ? ", and the command after it was not carried out" : ""}` : commands ? "The command after it was not carried out" : "The keys you pressed were not entered";
+          toast(why ? `${sentence(why)} ${lost}.` : `${text || !commands ? lost : "The command was not carried out"}: the rows or columns were still being moved.`, "error", 15_000);
         },
-        notEntered: (text) => toast(`${text ? `“${text}” was` : "The keys you pressed were"} not entered: the rows or columns were still being moved.`, "error", 15_000),
+        notYet: () => toast("The rows or columns are still being moved. Try again when they are there."),
         paste: (at, text, html) => self.somewhere(() => self.paste(at, text, html)),
         columnResized: (c, w) => self.columnResized(c, w),
         rowResized: (r, h) => void self.resizeLines("rows", r, 1, h),
@@ -1180,7 +1181,7 @@ export class WorkbookScreen {
       back: () => this.back(),
     });
     this.commands.register(...this.printing.commands());
-    this.gridWrap.append(this.outline.columns, this.outline.rows, this.grid.host, this.totals.el, this.imagesLayer.el, this.shapesLayer.el, this.slicersLayer.el, this.chartsLayer.el, this.printing.breaks.el, this.busyEl, this.failureEl, this.findBar.el, this.overNotes = el("div", { class: "over-notes" }, this.refusedNote, this.elsewhere));
+    this.gridWrap.append(this.outline.columns, this.outline.rows, this.grid.host, this.totals.el, this.imagesLayer.el, this.shapesLayer.el, this.slicersLayer.el, this.chartsLayer.el, this.printing.breaks.el, this.busyEl, this.keepingSaid, this.failureEl, this.findBar.el, this.overNotes = el("div", { class: "over-notes" }, this.refusedNote, this.elsewhere));
     this.root = this.render();
     this.titleEl.textContent = meta.name;
     this.rpc.onSaveState = () => this.renderStatus();
@@ -1502,6 +1503,7 @@ export class WorkbookScreen {
     this.disposed = true;
     this.root.ownerDocument.removeEventListener("keydown", this.keyOnTab, true);
     this.root.ownerDocument.removeEventListener("keydown", this.keyOnTool, true);
+    for (const type of ["mousedown", "click"] as const) this.root.ownerDocument.removeEventListener(type, this.pressWaits, true);
     this.root.ownerDocument.removeEventListener("click", this.toolClicked);
     this.root.ownerDocument.removeEventListener("carriedout", this.commandDone);
     this.look.keep(); this.look.dispose(); this.calculation.dispose();
@@ -1935,7 +1937,8 @@ export class WorkbookScreen {
       const r = b.getBoundingClientRect();
       b.setAttribute("aria-expanded", "true");
       showMenu(readOnly(this.role) ? forViewer(label, items(), this.readerWords.reason) : items(), r.left, r.bottom + 2, { label, hang: true,
-        onArrow: (d) => openMenuAt(menuButtons.indexOf(own) + d),
+        // The other menus come after what waits for the rows (see `pressWaits`).
+        onArrow: (d) => { if (!this.grid.holding) openMenuAt(menuButtons.indexOf(own) + d); },
         onClose: () => b.setAttribute("aria-expanded", "false") });
     };
     const menubar = el("nav", { class: "menubar", "aria-label": "Workbook menus" }, allMenus,
@@ -2021,6 +2024,7 @@ export class WorkbookScreen {
     this.tabsEl.addEventListener("pointerdown", () => this.holdTabs());
     root.ownerDocument.addEventListener("keydown", this.keyOnTab, true);
     root.ownerDocument.addEventListener("keydown", this.keyOnTool, true);
+    for (const type of ["mousedown", "click"] as const) root.ownerDocument.addEventListener(type, this.pressWaits, true);
     root.ownerDocument.addEventListener("click", this.toolClicked);
     root.ownerDocument.addEventListener("carriedout", this.commandDone);
     root.addEventListener("dragover", (e) => { e.preventDefault(); root.classList.add("dropping"); });
@@ -2466,6 +2470,7 @@ export class WorkbookScreen {
   private hear(e: ServerEvent): void {
     if (!("revision" in e) || typeof e.revision !== "number") return;
     const { revision } = e, missed = revision > this.heardTo + 1;
+    if ((e.event === "table_changed" || e.event === "table_view_changed") && e.origin !== this.rpc.session && this.model.named(e.table)) this.othersMoved++;
     const ours = e.event === "resync" ? Date.now() < this.ourTurn && revision > this.heardTo
       : ["sheet_changed", "table_changed", "tables_changed"].includes(e.event) && "origin" in e ? e.origin === this.rpc.session : null;
     if (missed || ours !== null) this.heard = [...this.heard.slice(-500), { revision, ours: !!ours && !missed }];
@@ -3630,6 +3635,7 @@ export class WorkbookScreen {
     if (shown.size === 0) return area.generation;
     if (shown.size === 1 && shown.has(area.generation ?? NaN)) return area.generation;
     toast(ROWS_MOVED);
+    this.turnedDown++;
     void this.refreshSheet(true);
     return null;
   }
@@ -3654,6 +3660,7 @@ export class WorkbookScreen {
     if (now.view_rev === view_rev && (generation === undefined || now.generation === generation) && now.ids.length === count
       && known.every((id, i) => id === undefined || id === now.ids[i])) return now.ids;
     toast(ROWS_MOVED);
+    this.turnedDown++;
     void this.refreshSheet(true);
     return null;
   }
@@ -3677,6 +3684,7 @@ export class WorkbookScreen {
     if (shown.size === 1) return [...shown][0];
     if (shown.size === 0) return info?.layout ?? null;
     toast("The sheet changed while you were working; it is being refreshed. Try again in a moment.");
+    this.turnedDown++;
     void this.refreshSheet();
     return null;
   }
@@ -4198,7 +4206,9 @@ export class WorkbookScreen {
         settle(false);
         await this.refreshSheet();
         if (this.active?.id === id && this.explainDataTable(e, edits[0])) return false;
-        if (moved && this.lost(id, edits, MOVED)) return false;
+        // Another cell is at that address now, so what it holds is no change that somebody made to it.
+        const elsewhere = moved || (code === "conflict" && lay && this.sheets.find((s) => s.id === id)?.layout !== lay.layout);
+        if (elsewhere && this.lost(id, edits, MOVED)) return false;
         if ((this.active?.id !== id || (code !== "conflict" && code !== "unavailable")) && this.keepTyped(id, edits, (e as Error).message)) return false;
         this.reportConflict(e, () => {
           const again = this.active?.id === id ? this.showCells(edits) : edits;
@@ -5066,14 +5076,73 @@ export class WorkbookScreen {
   }
 
   private keepingTimer = 0;
+  /** That keys wait, for who does not see the line: said once, not at every key. */
+  private keepingSaid = el("div", { class: "sr-only", role: "status" });
+  /** Keys wait for the rows, with this text in them; null: not any more. The line shows the text,
+   *  which is in no cell yet. */
+  private keepingKeys(text: string | null): void {
+    if (text === null) {
+      clearTimeout(this.keepingTimer);
+      this.keepingTimer = 0;
+      this.keepingSaid.textContent = "";
+      if (this.busyEl.textContent!.startsWith(KEEPING)) this.busy(null);
+      return;
+    }
+    const line = () => {
+      const all = this.grid.keptText, shown = all.length > 60 ? `…${all.slice(-60)}` : all;
+      if (this.busyEl.hidden || this.busyEl.textContent!.startsWith(KEEPING)) this.busy(shown ? `${KEEPING}: “${shown}”` : `${KEEPING}…`);
+    };
+    // Not for a moment that nobody notices.
+    if (!this.keepingTimer) this.keepingTimer = window.setTimeout(() => { this.keepingSaid.textContent = `${KEEPING}.`; line(); this.keepingShown = true; }, 150);
+    else if (this.keepingShown) line();
+  }
+  private keepingShown = false;
+
+  /** A press on a tool, a menu or the Undo of a message while rows are being moved: it comes after
+   *  the keys that wait, and is for the rows as they are then. The keyboard stays where it is. */
+  private pressWaits = (e: MouseEvent): void => {
+    if (e.button || !e.isTrusted || !this.grid.holding) return;
+    const target = (e.target as Element).closest?.<HTMLElement>("button, input, select, a, [role=button]");
+    if (!target?.closest(".toolbar, .menubar, .outline, .toast-action") || target.getAttribute("aria-disabled") === "true") return;
+    // Nothing in these acts on the cells, and leaving is one of them.
+    if (target.closest(".menubar") && /^(File|Help)$/.test(target.textContent!.trim())) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.type !== "click") return;
+    if (!this.grid.host.contains(document.activeElement)) this.grid.focus();
+    const { clientX, clientY, detail } = e;
+    this.grid.holdCommand(() => {
+      // What opens or takes text has the keyboard, as after any press.
+      if (target.matches("input, select, [aria-haspopup]")) target.focus();
+      target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window, clientX, clientY, detail }));
+    });
+  };
 
   /** A command of the person that adds, removes, hides or orders rows or columns. What is typed before
    *  its answer and the rows as they are then is kept, and is for the cell that is selected then. */
   private rearranging<T>(work: () => Promise<T>): Promise<T> {
-    const run = this.grid.holdKeys(() => this.somewhere(async () => { try { return await work(); } finally { await this.rowsRead(); } }));
+    const { active } = this, refused = this.turnedDown + this.rpc.refused.count, others = this.othersMoved;
+    const lay = active && this.lay(active.id, this.grid.active.r);
+    /** Why what waits is for no cell that is known, if it is not. */
+    const lost = async () => {
+      if (this.turnedDown + this.rpc.refused.count !== refused) return this.rpc.refused.why || "The rows or columns were not moved";
+      if (this.othersMoved !== others || (active && lay && !await this.sameCells(active.id, lay))) return "Someone else moved rows or columns at the same time";
+      return null;
+    };
+    const run = this.grid.holdKeys(() => this.somewhere(async () => {
+      try { return await work(); } finally {
+        await this.rowsRead();
+        const why = this.grid.keeping ? await lost() : null;
+        if (why) this.grid.giveUp(why);
+      }
+    }));
     this.rearranged = run.then(() => {}, () => {});
     return run;
   }
+  /** Commands that the page itself did not carry out, as the rows had changed. */
+  private turnedDown = 0;
+  /** Changes by others to the rows, the columns or the order of a Table of the open sheet. */
+  private othersMoved = 0;
   private rearranged = Promise.resolve();
 
   /** The cells on the screen, a table's too, are read as they are now; so is the selected cell when
@@ -5329,6 +5398,12 @@ export class WorkbookScreen {
   }
 
   /** Ctrl/Cmd+A: the records of the Table, or the block of filled cells, around `at`. */
+  /** The block around a cell, with what was typed last in it. */
+  private async blockNow(at: Cell): Promise<Range | null> {
+    await this.inSheetOrder(() => this.afterUndo());
+    return this.sheetRegion(at);
+  }
+
   private async sheetRegion(at: Cell): Promise<Range | null> {
     if (!this.active) return null;
     const area = this.model.at(at.c);
@@ -6086,7 +6161,7 @@ export class WorkbookScreen {
 
   private async sortLevels(): Promise<void> {
     if (readOnly(this.role)) { this.refuse(VIEW_ONLY); return; }
-    await this.tools.sort(() => this.selectedSheetArea("Sorting a range"), () => this.sheetRegion(this.grid.active));
+    await this.tools.sort(() => this.selectedSheetArea("Sorting a range"), () => this.blockNow(this.grid.active));
   }
 
   /** The filter that ordinary cells of the open sheet have. */
@@ -6115,12 +6190,14 @@ export class WorkbookScreen {
     if (area) { this.columns.filterByValues(area, at.c, x, y); return; }
     // Beside a table the filter is the table's, from the key as from the menu.
     if (this.table()) { this.act.filter(); return; }
+    // One cell stands for the block around it; it stays the one that is selected.
+    let range = s;
     if (s.r0 === s.r1) {
-      const block = await this.sheetRegion(at);
+      const block = await this.blockNow(at);
       if (!block || block.r1 <= block.r0) { this.refuse("Go to a cell of the rows to filter first."); return; }
-      this.grid.select({ r: block.r0, c: block.c0 }, { r: block.r1, c: block.c1 });
+      range = block;
     }
-    this.rangeFilterPopup(true, x, y, at.c);
+    this.rangeFilterPopup(true, x, y, at.c, range);
   }
 
   /** Ctrl+Shift+L: open the filter of the column here, or take the filter off. */
@@ -6417,7 +6494,16 @@ export class WorkbookScreen {
     } else this.grid.setRowSizes(sizes);
   }
 
+  private layoutRead = Promise.resolve();
+  /** Read the sizes of the open sheet's lines. Done when the grid has them, also when they are asked
+   *  for once more meanwhile. */
   private async loadSheetLayout(): Promise<void> {
+    let last = this.layoutRead = this.readLayout();
+    await last;
+    while (last !== this.layoutRead && !this.disposed) { last = this.layoutRead; await last; }
+  }
+
+  private async readLayout(): Promise<void> {
     if (!this.active) return;
     const sheet = this.active.index;
     const mine = ++this.layoutSeq;
@@ -6464,12 +6550,14 @@ export class WorkbookScreen {
     } catch { /* no strips */ }
   }
 
-  private async changeOutline(change: () => Promise<SheetOutline>): Promise<void> {
+  private async changeOutline(change: () => Promise<SheetOutline>, then?: () => void): Promise<void> {
     if (!this.active) return;
     if (readOnly(this.role)) { this.refuse("You can only view this workbook."); return; }
     await this.rearranging(async () => {
-      try { this.outline?.set(await change()); } catch (e) { toastError(e); }
+      let done = false;
+      try { this.outline?.set(await change()); done = true; } catch (e) { toastError(e); }
       await this.loadSheetLayout();
+      if (done) then?.();
     });
   }
 
@@ -6487,12 +6575,13 @@ export class WorkbookScreen {
 
   /** Fold or show the innermost group at the active cell. */
   private foldHere(collapsed: boolean): void {
-    const { axis } = this.linesOf(), at = this.grid.active;
+    const { axis } = this.linesOf(), at = this.grid.active, before = this.grid.selection();
     const near = (a: LineAxis) => { const groups = (this.outline?.get(a) ?? []).filter((g) => g.collapsed !== collapsed); return groupAt(groups, a === "rows" ? at.r : at.c); };
     const by = near(axis) ? axis : axis === "rows" ? "columns" : "rows", g = near(by);
     if (!g) { toast(collapsed ? "No open group holds this cell." : "No folded group is next to this cell. Its button is on the line after the group."); return; }
-    void this.changeOutline(() => this.rpc.call("sheet_fold", { sheet: this.active!.index, axis: by, start: g.start, count: g.count, collapsed })).then(() => {
-      if (collapsed) this.grid.select(by === "rows" ? { r: g.start + g.count, c: at.c } : { r: at.r, c: g.start + g.count });
+    void this.changeOutline(() => this.rpc.call("sheet_fold", { sheet: this.active!.index, axis: by, start: g.start, count: g.count, collapsed }), () => {
+      // Not when the person selected something else meanwhile.
+      if (collapsed && sameRange(before, this.grid.selection())) this.grid.select(by === "rows" ? { r: g.start + g.count, c: at.c } : { r: at.r, c: g.start + g.count });
     });
   }
 
@@ -6560,6 +6649,7 @@ export class WorkbookScreen {
   private async hideLines(axis: "rows" | "columns", start: number, count: number, hidden: boolean): Promise<void> {
     if (!this.active) return;
     start = Math.max(0, start);
+    const before = this.grid.selection();
     await this.rearranging(async () => { try {
       count = Math.max(1, count);
       await this.rpc.call("sheet_set_hidden", { sheet: this.active!.index, axis, start, count, hidden });
@@ -6567,7 +6657,7 @@ export class WorkbookScreen {
       // The grid learns the new sizes first, then the selection moves past what was hidden:
       // moving it earlier left a moment in which the keyboard still saw the hidden lines.
       await this.loadSheetLayout();
-      if (hidden) {
+      if (hidden && sameRange(before, this.grid.selection())) {
         const sel = this.grid.selection();
         if (axis === "rows") this.grid.select({ r: Math.min(this.model.rowCount() - 1, start + count), c: sel.c0 });
         else this.grid.select({ r: sel.r0, c: Math.min(this.model.columns().length - 1, start + count) });
@@ -6640,12 +6730,12 @@ export class WorkbookScreen {
   }
 
   /** S.06: filter the selected range by the values of the active cell's column. */
-  private rangeFilterPopup(header: boolean, x: number, y: number, clicked?: number): void {
-    if (!this.active || this.overTable("Filtering a range")) return;
+  private rangeFilterPopup(header: boolean, x: number, y: number, clicked?: number, range?: Range): void {
+    const sel = range ?? this.grid.selection();
+    if (!this.active || this.overTable("Filtering a range", sel.c0, sel.c1)) return;
     // It hides whole rows, the records in them too.
     if (this.model.tables.length) { this.refuse("A range beside a Table cannot be filtered: it would hide the Table's rows too."); return; }
     const sheet = this.active.index;
-    const sel = this.grid.selection();
     const prev = this.rangeFilter?.sheet === sheet ? this.rangeFilter : null;
     const area = prev && sel.r0 === sel.r1 && sel.c0 === sel.c1 ? prev.area : areaOf(sel);
     header = prev && area === prev.area ? prev.header : header;
@@ -6675,6 +6765,7 @@ export class WorkbookScreen {
             toast(keep ? `${formatCount(hidden)} ${hidden === 1 ? "row" : "rows"} hidden by the filter` : "Filter cleared; every row is shown");
           } catch (e) { toastError(e); }
           await this.loadSheetLayout();
+          this.onShownRow();
         });
       },
       ...this.columnWords(area, header, column),
@@ -6683,8 +6774,15 @@ export class WorkbookScreen {
         this.rangeFilter = { sheet, area, header, column, keep: null, color };
         toast(`${formatCount(hidden)} ${hidden === 1 ? "row" : "rows"} hidden by the filter`);
         await this.loadSheetLayout();
+        this.onShownRow();
       }),
     }, this.grid);
+  }
+
+  /** The selected cell when a filter hid its row: the next one below that is shown, else above. */
+  private onShownRow(): void {
+    const { grid } = this, { r, c } = grid.active, s = grid.selection();
+    if (s.r0 === s.r1 && grid.rowHeight(r) === 0) grid.select({ r: grid.next({ r: r - 1, c }, 1, 0).r, c });
   }
 
   /** A column of ordinary cells in words: its heading, or its letter, and what is under it. */
@@ -7076,7 +7174,7 @@ export class WorkbookScreen {
   private async sortMenu(anchor: HTMLElement): Promise<void> {
     const area = this.here(), at = { ...this.grid.active }, c = at.c, sel = this.grid.selection();
     // One cell stands for the cells around it, as in the Sort dialog.
-    const block = !area && sel.r0 === sel.r1 ? await this.sheetRegion(at).catch(() => null) : null;
+    const block = !area && sel.r0 === sel.r1 ? await this.blockNow(at).catch(() => null) : null;
     const r = anchor.getBoundingClientRect();
     const items: MenuItem[] = area ? (() => {
       const col = area.column(c)!, { sort, filters } = area.info.view;
