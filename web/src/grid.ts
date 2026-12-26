@@ -155,6 +155,8 @@ export interface Began {
   /** The entry of ours in an ordinary cell that was saved and not read since, when its text does not tell
    *  what the server has now. */
   over?: Write;
+  /** The cell was pressed while a command of the person was moving rows, columns or what cells hold. */
+  moving?: boolean;
 }
 
 /** A key that writes a character. With AltGr some are written while Ctrl counts as down. */
@@ -1563,7 +1565,7 @@ export class Grid {
     // A second press on the cell opens it: it is still the one that was seen first.
     const seen = this.pressedAt;
     this.select({ r, c }, e.shiftKey ? this.anchor : { r, c }, false);
-    if (held) this.pressedAt = { cell: { r, c }, base: this.model.base(r, c), began: this.handlers.began?.({ r, c }) };
+    if (held) this.pressedAt = { cell: { r, c }, base: this.model.base(r, c), began: { ...this.handlers.began?.({ r, c }), moving: true } };
     else if (seen?.cell.r === r && seen.cell.c === c) this.pressedAt = seen;
   }
 

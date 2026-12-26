@@ -4207,7 +4207,7 @@ export class WorkbookScreen {
         await this.refreshSheet();
         if (this.active?.id === id && this.explainDataTable(e, edits[0])) return false;
         // Another cell is at that address now, so what it holds is no change that somebody made to it.
-        const elsewhere = moved || (code === "conflict" && lay && this.sheets.find((s) => s.id === id)?.layout !== lay.layout);
+        const elsewhere = moved || (code === "conflict" && edits[0].began?.moving) || (code === "conflict" && lay && this.sheets.find((s) => s.id === id)?.layout !== lay.layout);
         if (elsewhere && this.lost(id, edits, MOVED)) return false;
         if ((this.active?.id !== id || (code !== "conflict" && code !== "unavailable")) && this.keepTyped(id, edits, (e as Error).message)) return false;
         this.reportConflict(e, () => {
@@ -5084,6 +5084,7 @@ export class WorkbookScreen {
     if (text === null) {
       clearTimeout(this.keepingTimer);
       this.keepingTimer = 0;
+      this.keepingShown = false;
       this.keepingSaid.textContent = "";
       if (this.busyEl.textContent!.startsWith(KEEPING)) this.busy(null);
       return;
