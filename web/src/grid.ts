@@ -2101,7 +2101,8 @@ export class Grid {
 
   /** An entry in `cell` is over: Enter or Tab goes on from there. */
   moveOn(cell: Cell, dr: number, dc: number, changed: boolean): void {
-    const run = this.run, next = { r: Math.max(0, cell.r + dr), c: dr && run ? run.c : Math.max(0, cell.c + dc) };
+    // Never to a line that is hidden: the next entry would go where nobody sees it.
+    const run = this.run, on = this.next(cell, dr, dc), next = { r: Math.max(0, on.r), c: dr && run ? run.c : Math.max(0, on.c) };
     this.select(next, next);
     if (dc) this.run = { c: run?.c ?? cell.c, typed: run?.typed || changed };
   }
