@@ -4,7 +4,7 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 the storage format; such versions migrate workbooks on open and keep the old file (see
 docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
-## Unreleased
+## 0.6.0 - 2026-12-27
 
 This release fills in the everyday spreadsheet tools: pivot tables on a sheet, printing, what-if
 tools, more charts, protection, links to share and named versions. It also fixes the leads of a new
@@ -518,6 +518,63 @@ review did not cover the whole code.
   docs/OPERATIONS.md describes.
 - Shared links, the commenter role, hidden formulas, versions and templates are new. They had a separate
   security review, by reading, and every finding is fixed. Nobody outside the project has reviewed them.
+
+### Known issues
+
+These faults are known in this release. Each has an issue, and a fix is planned.
+
+#### Typing right after a command
+
+- A word typed with a pause can be cut in two after a refused insert, or after Cmd+Z during a slow sort.
+  The second half replaces the cell's value; Undo brings it back. (#134)
+- An arrow key pressed just after a click on a moving row makes the next word be dropped. (#135)
+- After keys were dropped, a click in the formula bar does not let you type again. Click a cell or press
+  Escape. (#136)
+- After keys were dropped, toolbar commands do nothing until you click a cell or press Escape, and only
+  the first one is named. (#137)
+- After closing a message with its x, the next typed word goes nowhere. Click a cell first. (#138)
+- After closing the File menu with Escape, or cancelling Data > Sort…, typing goes nowhere. Click a cell
+  first. (#139)
+- The fill handle and column resizing do nothing while a sort or insert is still running. (#140)
+- A right click followed by Escape during a sort still opens the menu. (#141)
+- *Correct* in the not-saved note keeps only the first dropped entry. The message lists them all. (#142)
+- Leaving while a save is slow can ask twice, and does not name the typed text. (#143)
+- Typing quickly on a row brought back by Undo of a delete can be dropped, with a message. (#144)
+
+#### Dates and typed values
+
+- A cell with the Text format does not keep typed text: `007` becomes 7 and long numbers lose digits.
+  (#145)
+- A filter condition on a Table's date column does not understand `4/1/27`. Use `2027-01-04`. (#163)
+- Converting a text column to dates can read `4/1/27` as the year 4. Check the preview. (#146)
+- SQL changes and webhook `update` rules store date text as it is, so `4/1/27` can become the year 4.
+  Send `2027-01-04`. (#147)
+- The format `hh:mm d/m/yy` shows the month as 0. (#148)
+- Undo of *Split text to columns* may leave a date format on an empty cell. (#149)
+- A formula that gives a date shows as a plain number in a file added to a workbook that has sheets.
+  (#151)
+- A time over 24 hours (`[h]:mm`) becomes text if you open the cell and press Enter. (#152)
+- Cells with no date format read typed dates month first. There is no region setting yet. (#153)
+- A time zone other than UTC is dropped from a date and time written to a Table:
+  `2027-01-04T14:30:00+05:30` is stored as 14:30. Send the time in UTC. (#162)
+
+#### Other
+
+- *Replace* can match a formatted number such as `$1,234.50` and change nothing. (#150)
+- In a short window the filter panel's *Apply* button can be out of reach. Typing in its search box
+  brings it back. (#164)
+- Sorting with only a filled formula column selected does nothing. Select one cell instead. (#154)
+- A pivot heading can lose its first letter in a narrow column. (#155)
+- The find bar's match count may not follow a change made in another window. (#156)
+- Very fast entry on a busy machine once gave "too many requests in flight" and lost three formulas.
+  (#157)
+- Some messages say "Pasted 1 cells." or "Moved 1 cells.". (#127)
+- On the toolbar, the Right arrow key stops at Undo while Redo is off. (#129)
+- Merging from the command palette and typing at once on a slow connection can refuse the second word.
+  (#158)
+- An emoji from an emoji picker is lost when it is the first character typed on a selected cell. (#159)
+- When the server stops, an open browser is sometimes not told why its workbook closed. No data is lost.
+  (#161)
 
 ## 0.5.1 - 2026-12-24
 

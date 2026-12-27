@@ -2,7 +2,7 @@
 
 A release is built, tested and packaged by CircleCI from a version tag, waits in CircleCI
 for a maintainer's approval, and only then becomes public. Nothing runs on a push. The last
-release is 0.5.1.
+release is 0.6.0.
 
 | Channel | What users run | Built by |
 |---|---|---|
@@ -171,10 +171,10 @@ is compiled. Bottles in the tap would remove that limit (open item).
 The packaging scripts run anywhere, with a binary standing in for a release build:
 
 ```bash
-tools/release/smoke.sh target/debug/alephgrid 0.5.1
-tools/release/package.sh 0.5.1 aarch64-apple-darwin target/debug/alephgrid dist
-node tools/release/npm.mjs 0.5.1 dist npm-out      # needs all four archives in dist
-python3 tools/release/pypi.py 0.5.1 dist wheels --target aarch64-apple-darwin   # default: all four
-tools/release/homebrew.sh 0.5.1 dist/SHA256SUMS /tmp/alephgrid.rb   # needs the four checksums
+tools/release/smoke.sh target/debug/alephgrid 0.6.0
+tools/release/package.sh 0.6.0 aarch64-apple-darwin target/debug/alephgrid dist
+node tools/release/npm.mjs 0.6.0 dist npm-out      # needs all four archives in dist
+python3 tools/release/pypi.py 0.6.0 dist wheels --target aarch64-apple-darwin   # default: all four
+tools/release/homebrew.sh 0.6.0 dist/SHA256SUMS /tmp/alephgrid.rb   # needs the four checksums
 python3 -m venv /tmp/ag && /tmp/ag/bin/pip install wheels/*.whl && /tmp/ag/bin/alephgrid --version
 ```
