@@ -225,7 +225,7 @@ export interface GridHandlers {
   /** Sheets: the block of filled cells around a cell, for Ctrl/Cmd+A. */
   region?(at: Cell): Promise<Range | null>;
   /** A paste: the clipboard's text and, when another app put it there, its HTML. */
-  paste(at: Cell, text: string, html?: string): void;
+  paste(at: Cell, text: string, html?: string): void | Promise<void>;
   columnResized(col: number, width: number): void;
   /** A row's height was dragged or auto-fitted (sheets, S.05). */
   rowResized?(row: number, height: number): void;
@@ -1938,7 +1938,12 @@ export class Grid {
       if ("command" in next) { this.leaveEditor(); next.command(); }
       else if (next instanceof KeyboardEvent) known = this.press(next);
       else if (this.editing) this.insert(next.text);
-      else this.handlers.paste(this.active, next.text, next.html || undefined);
+      else {
+        // It finds out first which cells it is for: what comes after it goes over it, never before it.
+        const on = {}, done = () => { if (this.holds.delete(on) && !this.holds.size && !this.disposed) this.letGo(); };
+        this.holds.add(on);
+        void Promise.resolve(this.handlers.paste(this.active, next.text, next.html || undefined)).then(done, done);
+      }
       if (!known) {
         // Nothing of an entry that would be another one than the person typed.
         if (this.editing) this.cancelEditor();
