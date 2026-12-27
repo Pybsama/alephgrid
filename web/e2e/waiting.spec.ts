@@ -129,6 +129,10 @@ const NEXT: Record<string, Next> = {
   "Mod+A in a word": { words: ["X"], go: async (page) => { await page.keyboard.type("abc"); await press(page, "ControlOrMeta+a"); await word(page, "X"); } },
   "Mod+Z in a word": { words: ["abcX"], go: async (page) => { await page.keyboard.type("abc"); await press(page, "ControlOrMeta+z"); await word(page, "X"); } },
   "Shift and arrows, Delete and End": { words: ["aYcZ"], go: async (page) => { await page.keyboard.type("abbc"); await press(page, "ArrowLeft", "Shift+ArrowLeft", "Shift+ArrowLeft"); await page.keyboard.type("Yq"); await press(page, "ArrowLeft", "Delete", "End"); await word(page, "Z"); } },
+  "four words, each with other keys": {
+    words: ["abXc", "one X", "X", "aYcZ"],
+    go: async (page, again) => { for (const k of ["ArrowLeft in a word", "Alt+Backspace", "Mod+A in a word", "Shift and arrows, Delete and End"]) await NEXT[k].go(page, again); },
+  },
   "a word, then Undo in the toolbar": { words: ["aaa"], go: async (page) => { await word(page, "aaa"); await tool(page, "Undo").click(); } },
   "a word, then Sort in the toolbar": { words: ["aaa"], go: async (page) => { await word(page, "aaa"); await tool(page, "Sort").click(); await pick(page, /^(city: )?.*A (to|→) Z/); } },
   "a word, the command again and a word": { words: ["aaa", "bbb"], go: async (page, again) => { await word(page, "aaa"); await again(); await word(page, "bbb"); } },
@@ -158,7 +162,7 @@ function verdict(got: State, waited: State, base: State, words: string[], said: 
 async function atRest(l: Look): Promise<State> {
   const end = Date.now() + 15_000;
   await l.page.waitForTimeout(300);
-  while (Date.now() < end && Date.now() - l.line.at < 900 + l.line.ms + l.line.out) await l.page.waitForTimeout(50);
+  while (Date.now() < end && (Date.now() - l.line.at < 900 + l.line.ms + l.line.out || await l.page.getByText("Saving…", { exact: true }).first().isVisible())) await l.page.waitForTimeout(50);
   return l.state();
 }
 
@@ -170,8 +174,7 @@ async function run(l: Look, command: Command, next: Next, late: Late | null): Pr
   if (!late) await l.page.waitForTimeout(2500);
   const base = await l.state();
   await next.go(l.page, async () => { await again(); if (!late) await l.page.waitForTimeout(2500); });
-  if (!late) await l.page.waitForTimeout(1200);
-  return { base, end: await l.state() };
+  return { base, end: await (late ? l.state() : atRest(l)) };
 }
 
 async function compare(context: BrowserContext, command: Command, next: Next, lates: Late[]): Promise<void> {
@@ -196,12 +199,14 @@ async function compare(context: BrowserContext, command: Command, next: Next, la
 const LATES: Late[] = ALL ? [{ ms: 0, out: false }, { ms: 150, out: false }, { ms: 150, out: true }, { ms: 600, out: false }, { ms: 600, out: true }] : [{ ms: 150, out: false }, { ms: 400, out: true }];
 
 for (const [what, command] of Object.entries(COMMANDS)) for (const [then, next] of Object.entries(NEXT)) {
-  // Every command with two words, and every next step after one command of a sheet and one of a table.
-  const inCI = then === "two words" || what === "Insert row above" || (what === "Insert table rows above" && /again|toolbar/.test(then)) || (/^Fold/.test(what) && /four/.test(then));
+  // Every command with two words, and every next step after one command of a sheet and one of a table:
+  // the editing keys in one go. About 9 minutes with one worker.
+  const alone = /^(ArrowLeft|Alt|Mod\+A|Shift)/.test(then);
+  const inCI = then === "two words" || (what === "Insert row above" && !alone) || (what === "Insert table rows above" && /again|toolbar/.test(then)) || (/^Fold/.test(what) && /120 ms/.test(then));
   // The value that is filtered out is not in the list a second time.
   if (/^a filter/.test(what) && /again/.test(then)) continue;
   if (!ALL && !inCI) continue;
-  test(`${what}, then ${then}: as after waiting`, async ({ context }) => { await compare(context, command, next, LATES); });
+  test(`${what}, then ${then}: as after waiting`, async ({ context }) => { await compare(context, command, next, ALL || what === "Insert row above" ? LATES : LATES.slice(0, 1)); });
 }
 
 /** The value that a press at row `r` of column B shows, and the word typed after it. */

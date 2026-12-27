@@ -393,7 +393,8 @@ review did not cover the whole code.
   after it is entered nowhere, and a message names the text. So is a text with a key that cannot be kept,
   such as an undo inside the word.
 - A cell that you press while rows are being moved is the one you see. What you type then goes into that
-  record or cell, or is kept in the note.
+  record or cell, or is kept in the note. A right click opens its menu when the rows are there, if
+  its place still has what you saw.
 - *Insert cells…*, *Delete cells…*, *Sort…* and *Subtotals…* close as soon as you confirm them. Keys that you
   typed next went into the closing dialog. If the change is refused, a message says why.
 - Enter and Tab go past hidden rows and columns at once. After a filter, the second word could go into a row
