@@ -35,7 +35,7 @@ export function editText(t: TypedText, e: KeyboardEvent): TypedText | null {
     // One line only: in more of them it depends on how they are drawn.
     if (!plain || value.includes("\n")) return null;
     // On a Mac, Home and End move the caret of a field in some browsers and only scroll in others.
-    if (mac && /^(Home|End)$/.test(e.key) && !/ Chrome\//.test(navigator.userAgent)) return null;
+    if (mac && /^(Home|End)$/.test(e.key) && !/Chrome\//.test(navigator.userAgent)) return null;
     next = e.key === "Home" || e.key === "ArrowUp" ? 0 : value.length;
   } else if (takes || e.key === "ArrowLeft" || e.key === "ArrowRight") {
     if (takes && from !== to && (plain || word || mod)) return putText(t, "");

@@ -310,7 +310,7 @@ test("after a sort in the filter with one cell selected, it is still the one tha
   await l.close();
 });
 
-test("that keys wait is shown with their text and told once, and a right click elsewhere waits for its turn", async ({ context }) => {
+test("that keys wait is shown with their text and told once, and a right click on a row that moved opens no menu", async ({ context }) => {
   const l = await look(context, false), { page, line } = l;
   line.ms = 1500;
   await page.evaluate(() => {
@@ -325,7 +325,7 @@ test("that keys wait is shown with their text and told once, and a right click e
   await expect(page.locator(".busy")).toHaveText("What you type is entered when the rows are there: “word”");
   const [x, y] = await box(page, 5, 1);
   await page.mouse.click(x, y, { button: "right" });
-  await expect(page.locator(".toast")).toContainText("Try again when they are there.");
+  await expect(page.locator(".toast")).toContainText("The rows or columns were still being moved. Try again.");
   await expect(page.locator(".menu")).toHaveCount(0);
   await expect(page.locator(".grid-editor")).toHaveValue("word");
   await expect(page.locator(".busy")).toBeHidden();
@@ -334,6 +334,21 @@ test("that keys wait is shown with their text and told once, and a right click e
   await press(page, "Enter");
   expect((await atRest(l)).cells[2][1]).toBe("word");
   await l.close();
+});
+
+test("a right click while a filter is being made opens the menu of a column that stays, and none for another record", async ({ context }) => {
+  for (const [r, c] of [[-1, 0], [1, 1]]) {
+    const l = await look(context, true), { page, line } = l;
+    await COMMANDS["a filter at the column's name"].ready!(l);
+    line.ms = 500;
+    await COMMANDS["a filter at the column's name"].go(page, l);
+    const [x, y] = await box(page, r, c);
+    await page.mouse.click(x, y, { button: "right" });
+    if (r < 0) await expect(page.getByRole("menuitem", { name: "Hide column", exact: true })).toBeVisible();
+    else await expect(page.locator(".toast")).toContainText("Try again.");
+    await expect(page.locator(".menu")).toHaveCount(r < 0 ? 1 : 0);
+    await l.close();
+  }
 });
 
 test("a dialog that moves cells is gone at once, and says why when it was refused", async ({ context }) => {

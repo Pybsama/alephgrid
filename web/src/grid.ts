@@ -174,7 +174,9 @@ export interface GridHandlers {
   notEntered?(text: string, commands: boolean, why?: string): void;
   /** What a cell that is pressed while rows are being moved shows, and where it stands. */
   pressed?(cell: Cell): Pressed;
-  /** Asked for with the pointer while rows are being moved, at a place that can be another then. */
+  /** Whether a cell that was pressed then is where it was, and shows the same. */
+  still?(seen: Pressed): boolean;
+  /** Asked for with the pointer while rows were being moved, at a place that has something else now. */
   notYet?(): void;
   /** A cell was pressed with ⌘ or Ctrl: open its link. False when it has none. */
   follow?(cell: Cell): boolean;
@@ -1714,10 +1716,9 @@ export class Grid {
     const { x, y } = this.point(e);
     e.preventDefault();
     if (this.holding) {
-      // The menu of the selected cells comes when they are there. Another place can be another row then.
-      const s = this.selection(), r = this.rowAt(y), c = this.colAt(x);
-      if (y < HEADER_H ? c >= s.c0 && c <= s.c1 && this.entire() === "columns" : r >= s.r0 && r <= s.r1 && (this.entire() === "rows" || (c >= s.c0 && c <= s.c1))) this.holdCommand(() => this.openMenu());
-      else this.handlers.notYet?.();
+      // It comes when the rows are there, if what was seen there is still in its place.
+      const seen = this.handlers.pressed?.({ r: y < HEADER_H ? 0 : this.rowAt(y), c: Math.max(0, this.colAt(x)) });
+      this.holdCommand(() => { if (seen && this.handlers.still?.(seen)) this.onContextMenu(e); else this.handlers.notYet?.(); });
       return;
     }
     if (y < HEADER_H) {

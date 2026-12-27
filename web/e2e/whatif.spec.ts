@@ -129,11 +129,12 @@ test("subtotals come and go", async ({ page }) => {
   const d = page.getByRole("dialog", { name: "Subtotals" });
   await d.getByRole("button", { name: "Add subtotals" }).click();
   await expect(d).toBeHidden();
-  expect(await cells(ws, 0, 0, 7, 2)).toEqual([["City", "Sales"], ["Lima", "10"], ["Lima Total", "10"], ["Oslo", "1"], ["Oslo", "2"], ["Oslo Total", "3"], ["Grand Total", "13"]]);
+  // The dialog closes at once; the rows come after it.
+  await expect.poll(() => cells(ws, 0, 0, 7, 2)).toEqual([["City", "Sales"], ["Lima", "10"], ["Lima Total", "10"], ["Oslo", "1"], ["Oslo", "2"], ["Oslo Total", "3"], ["Grand Total", "13"]]);
   await menuCommand(page, "Data", "Subtotals…");
   await d.getByRole("button", { name: "Remove subtotals" }).click();
   await expect(d).toBeHidden();
-  expect(await cells(ws, 0, 3, 2, 2)).toEqual([["Oslo", "2"], ["", ""]]);
+  await expect.poll(() => cells(ws, 0, 3, 2, 2)).toEqual([["Oslo", "2"], ["", ""]]);
 });
 
 test("consolidate adds ranges by their labels", async ({ page }) => {

@@ -978,7 +978,11 @@ export class WorkbookScreen {
           const lost = text ? `“${text}” was not entered${commands ? ", and the command after it was not carried out" : ""}` : commands ? "The command after it was not carried out" : "The keys you pressed were not entered";
           toast(why ? `${sentence(why)} ${lost}.` : `${text || !commands ? lost : "The command was not carried out"}: the rows or columns were still being moved.`, "error", 15_000);
         },
-        notYet: () => toast("The rows or columns are still being moved. Try again when they are there."),
+        still: ({ cell: { r, c }, base, began }) => {
+          const now = self.whereNow({ r, c, began });
+          return now?.r === r && now.c === c && self.model.base(r, c) === base && (!!began.table || began.lay?.layout === self.lay(self.active!.id, r)?.layout);
+        },
+        notYet: () => toast("The rows or columns were still being moved. Try again."),
         paste: (at, text, html) => self.somewhere(() => self.paste(at, text, html)),
         columnResized: (c, w) => self.columnResized(c, w),
         rowResized: (r, h) => void self.resizeLines("rows", r, 1, h),
