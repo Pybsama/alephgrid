@@ -66,6 +66,7 @@ const PART = new Set([
   "that keys wait is shown with their text and told once, and a right click on a row that moved opens no menu",
   "a right click while a filter is being made opens the menu of a column that stays, and none for another record",
   "a dialog that moves cells is gone at once, and says why when it was refused",
+  "a press, a drag of the fill handle and one of a column's edge show that they wait",
 ]);
 const left = new Set(PART);
 function check(title: string, body: (o: { context: BrowserContext }) => Promise<void>): void {
@@ -691,6 +692,28 @@ check("that keys wait is shown with their text and told once, and a right click 
   // The entry before it ended with the click, as it does when nothing waits.
   expect((await atRest(l)).cells[2][1]).toBe("word");
   await l.close();
+});
+
+check("a press, a drag of the fill handle and one of a column's edge show that they wait", async ({ context }) => {
+  for (const what of ["a press", "the fill handle", "a column's edge"]) {
+    const l = await look(context, false), { page } = l;
+    const [x, y] = await box(page, 1, 1);
+    await page.mouse.click(x, y);
+    const [left, top] = await box(page, 1, 1), [right] = await box(page, 1, 2), edge = left + (right - left) / 2;
+    l.line.ms = 1000;
+    await menuCommand(page, "Insert", /[Rr]ow.* above/);
+    if (what === "a press") await page.mouse.click(...await box(page, 4, 2));
+    else {
+      await page.mouse.move(edge, what === "a column's edge" ? (await box(page, -1, 1))[1] : top + 11);
+      await page.mouse.down();
+      await page.mouse.move(edge + 40, top + 60, { steps: 4 });
+    }
+    await expect(page.locator(".busy"), what).toHaveText(/^Waiting for the rows/);
+    if (process.env.SHOTS && what === "a press") await page.screenshot({ path: `${process.env.SHOTS}/round10-waiting-line.png` });
+    await page.mouse.up();
+    await expect(page.locator(".busy")).toBeHidden();
+    await l.close();
+  }
 });
 
 check("a right click while a filter is being made opens the menu of a column that stays, and none for another record", async ({ context }) => {
