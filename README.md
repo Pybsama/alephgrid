@@ -84,6 +84,7 @@ One command, on macOS and Linux (on Windows, use Docker or WSL). Nothing to buil
 
 ```sh
 npx alephgrid        # or: uvx alephgrid
+brew install alephgrid/tap/alephgrid   # Homebrew, then run: alephgrid
 ```
 
 It opens http://127.0.0.1:7878. Choose **Sample: US flights** for 10 million rows to try. With Docker:

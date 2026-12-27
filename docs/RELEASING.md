@@ -10,7 +10,7 @@ release is 0.6.0.
 | Docker | `docker run -p 7878:7878 ghcr.io/alephgrid/alephgrid` | `release-docker` (`Dockerfile.release`, from the tested binaries) |
 | npm (also pnpm, yarn, bun) | `npx alephgrid` · `npm i -g alephgrid` | `release-npm` (`tools/release/npm.mjs`) |
 | PyPI (also pipx, uv) | `uvx alephgrid` · `pipx install alephgrid` · `pip install alephgrid` | `release-pypi` (`tools/release/pypi.py`) |
-| Homebrew (once the tap exists) | `brew install alephgrid/tap/alephgrid` | by hand after the release (`tools/release/homebrew.sh`, see "Homebrew") |
+| Homebrew | `brew install alephgrid/tap/alephgrid` | by hand after the release (`tools/release/homebrew.sh`, see "Homebrew") |
 
 Every archive, image, npm package and wheel holding the binary carries `LICENSE`, `NOTICE` and
 `THIRD-PARTY-NOTICES.md` (written by `tools/licenses.py`; the image keeps them in
