@@ -4,6 +4,578 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 the storage format; such versions migrate workbooks on open and keep the old file (see
 docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
+## 0.6.0 - 2026-12-27
+
+This release fills in the everyday spreadsheet tools: pivot tables on a sheet, printing, what-if
+tools, more charts, protection, links to share and named versions. It also fixes the leads of a new
+security review. docs/SHEET_TOOLS.md describes each tool with its limits.
+
+### Read before upgrading
+
+- **Back up first.** The storage format of workbooks stays at 14, so no copy is made at the first
+  open. A workbook that uses new features, such as the new border styles, may not open in 0.5.1.
+- **Budgets that limit a person's agents are rewritten in the control database** at the first start. An
+  older server does not see the rewritten budgets. Do not run 0.5.1 or earlier on that database
+  afterwards. The rewrite was tested on the built-in control database, not on a shared Postgres one.
+- **Service tokens made by a disabled person stop working.** They work again if the person is enabled.
+  Before you upgrade, have an active owner make the tokens that must go on.
+- **Changing roles needs a recent sign-in,** as deciding does (`--step-up-minutes`, 60 by default). So
+  does disabling a person, choosing who decides, and inviting someone who may decide.
+- **Single sign-on without `auth_time`.** If your identity provider does not send it, people are asked
+  to sign in again at their first guarded action. If it is missing then too, the action is refused.
+  Those people cannot decide or change roles. Check your provider first. `--step-up-minutes 0` turns
+  the check off for everyone.
+- **Evidence packs made by 0.5.1 or earlier** fail `alephgrid evidence verify --public-key` with the
+  receipt key. Check them with `--keys`, or give the evidence key.
+- **SCIM:** a form of `active` that the server does not understand now gets an error (400) and changes
+  nothing. Leaving `active` out enables nobody.
+- **Only an owner of a space can move a workbook out of it.** Editors could before.
+- **There is a new role, `commenter`.** It reads like a viewer and adds comments. A shared link can give
+  it, and so can the role lists in Administration.
+- **Open workbooks are limited by memory, not by processor cores.** A full server closes a workbook
+  that has rested for 30 seconds (`--make-room-after`) and opens it again when it is used. Before,
+  a server opened only as many workbooks as it had cores.
+
+### What behaves differently
+
+- **The command palette moved to Ctrl+Shift+K** (⇧⌘K). Ctrl+K (⌘K) now inserts a link.
+- **Some browser shortcuts now act on the workbook.** Ctrl+P opens the print view. In the grid, Ctrl+1
+  opens Format cells, Ctrl+- deletes cells and Ctrl+Shift+= inserts them. docs/KEYBOARD.md has all.
+- **Typed and pasted times are values,** such as `14:30`. Start with an apostrophe to keep text.
+- **A space between two ranges** gives the cells they share, as in `=SUM(A1:B3 B2:C4)`.
+- **`SHEET`, `SHEETS` and `INFO("numfile")`** no longer count sheets that Alephgrid keeps for itself.
+- **More agent changes may wait.** Workbooks read as MCP resources, and messages of checks, now count as
+  text the agent read.
+- **Chart series** also differ by pattern, dash and mark. Five of the twenty series colors changed:
+  the fourth is red where it was rose, and none is purple or pink.
+- **Menus have a second level, and there is a Formulas menu.** Some commands moved. The command
+  palette finds them by the words people know, such as "freeze", "dropdown" or "hyperlink".
+- **One name for each thing:** Conditional formatting, Data validation, Trace cells and Possible
+  mistakes, in menus, dialogs and the palette.
+- **The color picker has new swatches.** Purple and pink are no longer offered. Files that use them
+  keep them. A tab color is chosen from the swatches.
+- **A formula that cannot be saved stays in its cell,** with the reason beside it.
+
+### New: pivot tables on a sheet
+
+- Make one from a Table or a range, on a new sheet or beside your cells. Drag fields to rows, columns,
+  values and filters.
+- Subtotals, grand totals, sorting, item filters, percentages and distinct counts.
+- It follows its source. Over 1,000,000 rows it waits for *Refresh*.
+- Double-click a value to see the rows behind it.
+- `GETPIVOTDATA` reads a value from a pivot table.
+- Slicers of the Table filter its pivot tables too.
+- Values get a number format. A pivot table says when it is out of date, with *Refresh* beside it.
+
+### New: printing
+
+- Print a sheet, a selection, a print area or all sheets, with a preview of the pages.
+- Page setup for each sheet: paper, margins, scale, repeated rows and columns, header and footer. It is
+  saved, can be undone and is kept in XLSX files.
+- Page breaks you set, and a page-break preview.
+- Ready-made headers and footers, and a button to fit all columns on one page.
+
+### New: writing and checking formulas
+
+- Pick references with the arrow keys or the mouse while you type in a cell, on other sheets too. F2
+  switches between picking and moving in the text.
+- *Evaluate formula* shows the result one part at a time.
+- Marks on possible mistakes, with a fix where there is one.
+- *Watch cells* keeps values in view. *Go to special* finds blanks, formulas, errors and more.
+- Formulas suggest Tables and their columns, and color their references.
+- *Pick on the sheet* in the fields of dialogs that ask for cells.
+
+### New: Tables
+
+- Color rules, color scales and data bars on whole columns, also by a formula over the row.
+- Text formats, colors, alignment and wrapped text on columns. The format painter carries them.
+- A total row that follows the filter, banded rows, and slicers.
+- *Format as table*, with four looks, and *Convert to range*, one undo step each.
+- Insert and delete cells over a Table insert or delete its rows.
+- `[@column]` and `Table[[#Totals],[column]]` work in cells.
+
+### New: charts
+
+- Ten types: waterfall, funnel, treemap, sunburst, radar, bubble, stock, box, pareto and gauge.
+- Trendlines with their equation and R² in the legend, and error bars.
+- Labels with a number format, logarithmic axes, gridline and legend choices, doughnuts, smooth lines,
+  and a color for each series or slice.
+- A chart can fill a sheet of its own. Copy it as an image, or download it as PNG or SVG.
+- Save the look of a chart as a template in the workbook.
+- A forecast chart shows the space between its bounds as a band. A chart that cannot use its data
+  offers to change the type or the data.
+- Box charts read every record of a Table. Scatter and bubble charts draw a sample of a large one, and
+  say so.
+
+### New: what-if and data tools
+
+- Data tables for one or two inputs, and scenarios with a report.
+- A solver with limits and whole numbers. Nothing is written until you keep the solution. It says
+  what it found, and can be run again after you change a limit.
+- Forecast sheets with a chart and bounds.
+- Subtotals, *Consolidate* and *Advanced filter*.
+- Flash fill (Ctrl+E) fills a column from your examples. It uses fixed rules and sends nothing.
+
+### New: everyday editing
+
+- AutoSum (Alt+=), line breaks in cells (Alt+Enter) and a formula bar that opens to several lines.
+- Insert and delete cells, and choose which way the others move.
+- Sort by several levels, by color or by your own lists, starting with the active column. Filter by
+  color.
+- Find in cells with wildcards and regular expressions. With several cells selected, find and replace
+  keep to the selection; *Search in* switches to the whole sheet.
+- *Refresh all* for connected Tables, Tables kept from a query and pivot tables.
+- Tables pasted from other programs keep merged cells, borders, alignment and wrapping. Their formulas
+  stay when they read only pasted cells. Column widths are kept if you ask.
+
+### New: formats, views and calculation
+
+- **Format cells** (Ctrl+1): number, alignment, font, border and fill in one dialog. Click the edges
+  of the preview to draw borders.
+- Color rules can be changed, reordered and removed in their panel.
+- Cell styles, with your own saved in the workbook. Border styles and colors.
+- Hide gridlines or headings for a sheet.
+- Split panes, zoom to selection, full screen, a second window, and R1C1 references.
+- Manual calculation (F9 calculates), and circular references worked out in rounds.
+- References across sheets, such as `=SUM(Jan:Dec!B2)`.
+- A list of links to other workbooks in imported files, and *Break links*. Those files are never opened.
+
+### New: things to insert
+
+- Shapes, text boxes that grow with their text, icons and symbols in groups you can search.
+  Checkboxes in cells.
+- Dropdown values as colored chips, and several values in one cell.
+- Allowed values by time or formula, a message when a cell is selected, three kinds of alert, and
+  *Circle invalid data*.
+- Links to web addresses, places in the workbook and email addresses.
+- On a server with accounts: `@mentions` in comments, threads assigned to a person, and a list of
+  your mentions.
+
+### New: protection, sharing and versions
+
+- **Protect a sheet.** Add the cells people can still edit, and choose what else stays allowed, who
+  edits which ranges, and which formulas viewers and agents do not see. The dialog names the cells
+  that stay open. A password is optional. An owner can open one more cell from the cell itself.
+- Cells left open for everyone who can edit are open to their agents too. Cells for *Only some people*
+  are not.
+- A range kept for some people cannot overlap one that is open to others.
+- **Protect the workbook,** so that nobody adds, deletes, renames, moves or hides sheets.
+- **Share by link.** An owner makes a link to one workbook, to view, comment or edit, for 1 to 90 days.
+  It needs accounts. Stopping the link ends open sessions.
+- **Named versions.** Open an old one read-only, or restore it as one step that can be undone. A
+  version says what it is on its own page.
+- Viewers and commenters see the tools they can use, and why a change is refused.
+- **Seven templates,** and your own, saved from a workbook.
+
+### New: files and functions
+
+- XLSX files keep charts and comment threads in both directions. They also keep long lists of allowed
+  values, scenarios of up to 32 cells, cell styles, shapes, calculation options, and the colors and
+  totals of Tables.
+- OpenDocument files keep borders, frozen panes, groups and color rules.
+- The formula engine knows 587 function names, up from 574, and calculates 561, up from 546. The other
+  26 refuse with a reason. All 2,479 verified cases pass; 31 more are in dispute.
+- `=SPARKLINE` draws a line, columns or wins and losses in its cell.
+- Also new: `IMTANH`, `IMCOTH`, `IMLOG`, `PERCENTIF`, `DAYSINMONTH`, `DAYSINYEAR`, `WEEKSINYEAR`,
+  `ISLEAPYEAR`, `EASTERSUNDAY`, `WEEKS`, `MONTHS`, `YEARS` and `ROT13`.
+
+### Faster
+
+- Sheets with many formulas over ranges are much faster to fill and edit. One edit on a sheet with
+  10,000 row sums took 19 seconds in 0.5.1 and now takes well under a second. Filling 50,000 cells
+  no longer slows as the sheet fills.
+- Small edits use less processor time.
+
+### Security
+
+A review of the code, by reading, left 45 leads to check. All 45 have a fix in this release. The
+review did not cover the whole code.
+
+- **Locks:** undo and redo could change locked cells, locked Tables or rows in a closed period. Now they
+  are refused. Locks also stay on their cells.
+- **Moved workbooks:** an editor could take a workbook away from the owners who set its limits. Only an
+  owner can now. A lake proposal can be decided only in the space that owns the connection.
+- **Agent sign-in:** a token could do more than it was issued for, and a refresh token could be used
+  twice at the same moment. Both are closed. The consent page names the real host, and waiting
+  requests and unused codes are limited.
+- **Sign-in:** wrong passwords in *Change password* now count towards the lockout. A silent single
+  sign-on no longer counts as a fresh one. Failed sign-ins leave a limited number of records.
+- **People who leave:** some forms of SCIM deactivation were ignored, and tokens outlived the person who
+  made them. Both now end access.
+- **Local mode:** a program without the local session can no longer create spaces.
+- **Masked data:** agents could learn masked values through replies, renamed columns, formulas or copies.
+  Labels now follow cells through edits, and copied or calculated values keep the strictest label.
+- **Shared links:** a link could read who changed the workbook and which agents work on it. Now it sees
+  only its own changes, and no names. A person whose account is disabled also loses the links they had
+  open.
+- **Hidden formulas:** the Excel check, sparklines, links to other workbooks and `FORMULATEXT` could show
+  them. Now none does.
+- **Protected sheets:** a Table on one could be sorted and filtered when that was not allowed.
+- **Versions:** a restore could bring masked values back unmasked. Now it keeps the labels or is refused.
+  Agents open no version, and a version shows people no more than the workbook does today.
+- **Templates:** one could carry data to another organization. Now it cannot. It also needs the role to
+  copy the workbook, and is on record in the space it came from.
+- **Labels:** a Table or sheet made from a query over masked columns was not masked, nor were cells pasted
+  after their sheet was deleted. Now they are. A deleted Table no longer leaves its labels behind.
+- **What an agent read:** some text shown to agents was not counted as read. Now it is.
+- **Budgets:** some changes were counted too low. Both keys of a moved row count. Over 1,000 keys, or a
+  value that is not a number, is past the budget. A partial revert gives back only its part. A
+  person's budgets belong to the space that set them.
+- **Evidence:** `--public-key` trusted other keys found in the pack. Now it trusts only yours and what it
+  signed. Key changes are checked against the root key.
+- **Uploads and imports:** dropped and expired uploads give their room back. Compressed files count at
+  their full size. Spreadsheet files that unpack too large are refused.
+- **Availability:** a silent source, a write-back that cannot be settled, or a malformed time stamp no
+  longer holds up other work.
+- **Outgoing connections:** the S3, Iceberg and Lance readers use a proxy in the server that connects
+  only to addresses it checked. This closes a point left open in 0.5.0. The proxy has unit tests, but
+  has not been tried in a full read.
+- **Python functions** no longer inherit open files of the server.
+- **Integrations:** the role is checked before the address. Webhook addresses stay out of errors, and
+  traces hold only the kind of error.
+- **Write-back to online workbooks** (experimental) refuses text that could be read as a formula.
+- **Releases** use no shared build cache, pin the upload tools by hash, and must come from `main`.
+
+### Fixed
+
+- Tables come back when an export is imported into an empty workbook.
+- Rules and charts on hidden sheets are exported, and no longer move to other sheets.
+- Renaming a sheet no longer points broken references at it.
+- Undo and redo keys work while a chart has the focus.
+- Viewers no longer see Reply, Resolve and Delete on comments. The server refused them already.
+- People who are signed out are asked to sign in before they connect an agent.
+- `LET`, `LAMBDA`, `MAP` and the other functions with names of their own work in a workbook that has a
+  Table. They were refused there.
+- XLSX files without some style lists open. A file that cannot be read is refused in words.
+- XLSX files with very many cell formats no longer take long to open.
+- Times that a formula works out, such as `=TIME(0,13,0)`, no longer show one minute early.
+- **A date typed into a cell with a day-first date format is read day first** (#117). In a cell with the
+  format `d/m/yy`, `4/1/27` is now 4 January 2027. It was read as 1 April. `1/13/27` is no date there
+  and stays text. When a cell with a date is opened, its text is what it shows, or `yyyy-mm-dd` if that
+  would not be read back as the same date. A list rule reads its dates as the cell does. Cells with
+  another format, or none, still read month first, and there is no region setting yet. One thing is new
+  there: a date with a time after it, such as `4/1/2027 14:30`, is now a date and time. It stayed text
+  before. Dates in formulas, such as `=DATEVALUE("4/1/27")`, are read as before.
+- **A date typed or pasted into a Table is the date that was meant** (#117). `4/1/27` in a column of dates
+  was saved as a day in the year 4, and nothing said so. It is now read as in a cell: 1 April 2027, or
+  4 January if the language of the column shows the day first. `2027-01-04` is the same date everywhere.
+  Text that is no date there, such as `13/1/27`, is refused, as `abc` is in a column of numbers. So is a
+  time in a column that holds only days: it was left out before. Dates that agents write or add with new
+  rows are read the same way. Dates that earlier versions saved wrong are not changed: look for years
+  below 100. A date typed as `4/1/27` in a filter condition is still not understood: use `yyyy-mm-dd`. SQL
+  changes and webhook "update" rules still hand their text to the database as it is. A proposal with a
+  date like `4/1/27` that was waiting from an earlier version asks to be previewed again.
+- **A value that goes to another cell stays what it is.** Dates and times could become another day, lose
+  their seconds or become text when they were copied, cut, filled, sorted or moved to a cell with
+  another format. Text such as `13/1/27` or `00123` could become a date or a number. This is also fixed
+  for *Remove repeats* and for the redo of a merge.
+- **An XLSX or ODS file that is added to a workbook with sheets keeps its dates.** `4/1/27` could come in as
+  1 April, and other dates as text. The date formats now come along too; other formats still do not.
+- *Remove repeats* took 4 January and 1 April for the same date when both showed `4/1/27`.
+- *Replace* in a date works on the text that the cell shows. The cell stays a date, and what it does not
+  show, such as the time or the year, stays too. If the cell could not show the new text as a date, it is
+  left as it is, and the preview does not count it. With *Whole cell* the new text is entered as if a
+  person typed it.
+- A date pasted from another app is read by the format that came with it.
+- A very long number format in a file could stop the app. A format of more than 1,000 characters is now
+  left out, and the import says so.
+- *Split text to columns* of a date such as `4 Jan 2027`: the `4` is a plain number, and not a date of 1900.
+- Date formats that begin with a language, such as `[$-809]dd/mm/yyyy`, show the date and no error.
+- *Replace all* could use an earlier preview. It now uses what the fields say.
+- *Replace* for one cell follows the same rules as *Replace all*, and says so when it leaves a cell as it is. The
+  preview and the message at the end also tell how many matches stay.
+- A date that is copied together with a Table keeps its day. Day and month could change places.
+- **Undo never skips a change that cannot be undone.** After a delete of more than 1,000,000 rows, an
+  import or a deleted table, Undo took back an older change instead, without a word. Now it says why
+  the latest change cannot be undone, and changes nothing. Older changes can still be undone from
+  Change history.
+- An export that failed or was cancelled could, on Linux, wait forever: no answer came, its place in
+  the queue stayed taken, and the server could not stop cleanly. The cause is a fault of the database
+  engine when it writes files on threads of its own; Alephgrid no longer uses them.
+- An export, sort or query that needs more temporary disk space than `--temp-budget` allows says so,
+  and what to do. It showed an error of the database.
+- *Undo* in a message takes back that change only. It could take back a later one.
+- *Filter* and the quick sorts work from one ordinary cell, as the key did.
+- An error in a dialog stands at the field to correct and goes when you change the field. Keyboard
+  focus is kept after an action finishes or is refused.
+- Plain phone numbers that start with `+` can be written back to online workbooks.
+- A new sheet no longer takes over the pivot table of a deleted sheet, which refused edits under it.
+- A number without a format shows at most ten digits everywhere: in the cell, to screen readers, to
+  agents, in OpenDocument files and in find. `62666510.429999687` is shown as `62666510.43`. The value
+  does not change.
+- An XLSX or OpenDocument export says how many rows of a large table it wrote and how many it left
+  out. The preview of such an XLSX file says so too.
+- Importing a file that holds only tables counts their sheets. It said that none were imported.
+- *Replace all* in a Table is no longer limited to 10,000 matches. It takes up to 1,000,000 records at
+  once.
+- `alephgrid mcp --serve` says what to do when the app is open on the same folder. A later session sees
+  the changes that an earlier one left waiting. For this, a folder keeps one agent connection for the
+  command: give each change a new `operation_id`, in later sessions too.
+- Messages say "1 sheet" and "3 sheets", and write large numbers with separators.
+- Find and Replace keep to the selected cells, on tables and on sheets, also when rows are selected by
+  their numbers or columns by their letters. The bar names the selection and the grid outlines it.
+- Find and Replace count the same cells: with the replace row open, the number of matches is the number
+  of cells that *Replace all* changes. The bar says which matches it leaves as they are, and why.
+- Capital letters follow one rule in Find, Replace and *Replace all*. They do not count unless *Match
+  case* is on. *Replace all* on a table followed another rule.
+- *Preview* lists the first changes, before and after. *Undo replace* goes away once the replacement is
+  undone, and Undo (Ctrl+Z) works from the find bar. Rows that a filter hides are not replaced.
+- Replace all in ordinary cells takes up to 1,000,000 cells. The window stopped at 10,000.
+- The fields of a pivot table open again when you select it after the workbook was closed.
+- In a narrow window a submenu opens under its item and no longer covers the menu.
+- Get data keeps the chosen file while you look at another source. Its list of sources is not cut at
+  720 px, a list of types stays inside the window, and numbers look as they will in the table.
+- New sheets are named Sheet1, Sheet2 and so on. A second untitled workbook is "Untitled workbook 2".
+- A cell keeps its earlier value until the result of a new formula is there. The formula showed first.
+- Inside the brackets of a table formula, columns are suggested and functions are not.
+- The footer stays on one line in a narrow window, and the name of the open sheet is not cut.
+- An export says first how many rows will not fit, and names only what your workbook has. It listed
+  things that are in the file. The message after the export stays until you close it.
+- From Enter until its result, a formula stays in the formula bar, its cell shows "…" or a paler
+  earlier value, and the workbook says "Saving…". It could say "Saved" too early.
+- A sheet name that is refused says the rule. A table whose name is refused keeps its old name.
+- Get data marks the values that do not fit a type you chose, says when decimals are rounded away, and
+  shows the reason beside the button.
+- Replace changes the match it was pressed on, also when the selection moves before the server answers.
+- A value or an AutoSum entered right after an Undo is saved. It could be refused as "someone else
+  changed" the cell. AutoSum does not write over a formula that is still being worked out.
+- A sheet tab opens when it is pressed while the row of tabs changes. In Firefox the open tab keeps its
+  whole name when the totals arrive. The Solve button works at the first press in Safari.
+- Screen readers hear the formula suggestions, and why a button in the find bar is not available.
+- A tall menu no longer lets the page show through its last items.
+- Space ticks new checkboxes as soon as the message says that they were added.
+- More counts in messages have thousands separators and the right plural.
+- Dates of a table are dates in XLSX and OpenDocument exports, exact to a millionth of a second. They
+  were text. The notes say what a cell cannot hold: days before March 1900, times of day alone, and
+  time zones (such times are written in UTC).
+- A table whose sheet also holds other cells is exported to a sheet named after it, `orders (table)`,
+  and the export says so. It was `orders (2)`, and nothing said which sheet held the rows.
+- Choosing a type that would change the values of a file says so before the import: how many, and
+  an example.
+- The question before a table is deleted lists the pivot tables, charts, slicers and saved queries
+  that read it. If a formula reads it, the dialog names the cell and offers no delete button.
+- A pivot table whose source was deleted says so, and offers to choose another source or to delete it.
+  It showed an error of the database.
+- A formula without its last closing brackets is saved with them. When a formula is refused, the cursor
+  goes to the place of the fault, not to the start.
+- Clicking the note "Editing Sheet1!A10" no longer discards the formula. The note does not push the grid
+  down, and goes when the edit ends.
+- A double click on a sheet tab renames it. What was typed next went into a cell.
+- After cells entered with Tab, Enter goes to the next row at the column where they began.
+- After you press a sheet tab, rename a sheet or choose one from the list of sheets, what you type goes to
+  the cells. The arrow keys still move along the tabs. F6 and Shift+F6 go from part to part of the window.
+- What you type in the formula bar is saved by Tab, Shift+Tab or a click on another cell. It was
+  thrown away without a word. A refused entry comes back to the bar with its reason.
+- A value or formula that a table refuses stays in its cell with the reason, and Escape brings the old value
+  back. It was thrown away.
+- Get data counts and marks every value that does not fit the chosen type. It counted only those equal to the
+  first one. An empty file offers nothing to add.
+- A formula that reads too many cells gives the number that is over the limit.
+- *Refresh all* names each pivot table that could not be refreshed, and why. It said that all were.
+- Screen readers hear when a change is not saved yet and when it is saved again, what a question says before
+  you answer it, and that a file is being added. The focus stays on the button meanwhile.
+- Pressed buttons have an outline, so they do not differ by a pale tint only.
+- A double click on a sheet tab renames the sheet in every browser. In some, the second press could be lost.
+  So could a press on *New function* while the list of functions was being read.
+- *Rename table* refuses an empty name, a cell address and signs that a table name cannot have, and says why.
+- XLSX files keep to the format in two more places: `#CIRC!` and `#ERROR!` are written as `#VALUE!` or as
+  text, and number formats of your own no longer use reserved numbers. The export notes say so, and
+  name the hidden sheets `_alephgrid` and `_alephgrid_data`.
+- What is typed in a cell or in the formula bar is saved in that cell when you click a sheet tab, or go to
+  another sheet through the list of sheets or a menu. The text was lost, and a message said that someone
+  else had changed the cell. The other sheet opens at once, with the press on its tab, and all that you
+  type next is for it, however slow the server is.
+- An entry that is refused after you went on is not lost: a note names its sheet and cell, and leads back
+  to it. One that is refused without asking the server keeps you where you are, with the text and the reason.
+- Enter in the formula bar goes to the cell below, as in a cell, and Shift+Enter goes up. After Enter, Tab,
+  Shift+Tab or a click the bar shows the next cell at once. Until the entry was saved it held the last
+  text, and what was typed quickly in the bar was added to it.
+- A slow save of your own no longer says that someone else changed the cell.
+- What you type before a new sheet or a copy of a sheet is there is the start of an entry in it. The first
+  letters were lost. Enter or Tab ends that entry. When you press an arrow or a shortcut in that time, or
+  type while a new table is being made, it is entered nowhere, and a message says what it was.
+- An entry that is still being saved is shown when you come back to its sheet, and the next edit of the cell
+  starts from it. The cell looked empty, and the next edit replaced the entry.
+- F2, a double click and a click in the formula bar right after a sheet is opened wait for what the cell
+  holds. The edit started empty, and replaced it.
+- F2 puts the caret at the end of the text. It selected the text, so the next letter replaced it.
+- When somebody deletes or hides the sheet you are on, a message names it and says which sheet you are on now.
+- When somebody moves your sheet, or copies one, while entries are being saved, they are saved in your sheet.
+  When rows, columns or cells were added, deleted or moved meanwhile, or a version was restored, each entry
+  is kept in a note with its place.
+- An entry sent just before another window copied a sheet further left, or restored a version, could land
+  in the wrong sheet without a word. Now it is refused, as after a sheet is deleted or moved.
+- After an import was stopped, the workbook could refuse every later change with "Current transaction is
+  aborted" until it was closed on the server and opened again. Now a stopped change is always taken back.
+- The note of an entry that was refused can be reached from the cells with F6, and says so.
+- A second entry in a cell, made while the first is still being saved, no longer replaces what somebody else
+  entered there in between. When the first is refused, the second is kept in the note as well.
+- F2, a double click and a click in the formula bar right after a paste, a fill, a clear, an Undo or a Redo
+  wait for what that leaves in the cell. The edit started from the old text and replaced the new one.
+- F6 goes on from the note of a refused entry, and Shift+F6 back. A message no longer covers the note.
+- What you type is not saved in another row or column when somebody adds or deletes rows or columns before you
+  press Enter. In a table it goes to its own record. Elsewhere it is kept in the note.
+- After a command of the menu bar, or a toolbar button pressed with the pointer, what you type goes into the
+  cell. The button kept the keyboard: the text was lost, and Enter pressed the button again. With the
+  keys you stay on the toolbar, and Escape still leads from a menu back to its button.
+- A word typed right after a sort or a filter chosen at a column's name no longer renames the column.
+- What you do right after you insert, delete, hide, sort, filter or group rows or columns, or undo, waits
+  until the rows are there: keys, a paste, and buttons of the toolbar and the menu bar. It is then done in
+  its order, in the cell that is selected. A line shows the text meanwhile, and screen readers say once that
+  it waits. Before, what you typed could replace a value in the old row, get lost under the next word, or be
+  refused as changed by somebody else.
+- When such a command is refused, or somebody else moves rows or columns at the same moment, what you typed
+  after it is entered nowhere, and a message names the text. So is a text with a key that cannot be kept,
+  such as an undo inside the word.
+- A press on a cell, a drag, a double click, a right click and a click in the formula bar wait too while rows are
+  being moved. When the rows are there, the cell at that place is selected. If it still shows what you pressed,
+  what you did next follows, also in a row or column that you have just put in. If not, nothing you did in the
+  meantime is carried out, nor what you do in the first second after. The first key that is given up is told at
+  once, and a word you typed is kept in the note. From then on all is given up, until you click a cell, press
+  Escape or use a button of the message. Before, *Delete*, a paste or *Delete row* could act on another row that
+  had moved there.
+- When a word that waits is given up, all of it is, with the letters you still type. The end of the word could be
+  entered alone. When a value is refused, what you typed behind it while rows were being moved is not entered.
+- A word typed right after a paste goes over the pasted value, also while rows are being moved. It was lost.
+- *Insert cells…*, *Delete cells…*, *Sort…* and *Subtotals…* close as soon as you confirm them. Keys that you
+  typed next went into the closing dialog. If the change is refused, a message says why.
+- Enter and Tab go past hidden rows and columns at once. After a filter, the second word could go into a row
+  that was hidden.
+- A filter or a sort from the filter of ordinary cells leaves the cell selected that was selected before, or
+  the nearest one that is shown. It selected the whole range, and the next word replaced the heading.
+- An amount or a percentage that you type over right after you entered it is no longer refused as changed by
+  somebody else.
+- A sort of ordinary cells leaves your selection as it was. The whole block was selected, and the next word
+  replaced its first cell.
+- A sort in the filter of ordinary cells sorts whole rows. By any column but the first of the range, the cells
+  to its left stayed where they were, and the rows were mixed up.
+- When you leave a workbook while something you typed waits for rows, you are asked first.
+- What you type over a cell of a table right after you open its sheet no longer replaces a change that somebody
+  else just made, and does not go into the next record.
+- A field that you tick in the panel of a pivot table keeps its tick while the change is being made.
+- *Correct* in the note of an entry whose rows or columns moved shows the cell first and changes nothing. You
+  select the right cell, and put the text there.
+- Rows typed quickly under the last row of a table are all added, in order. The second and third were lost.
+  When a row is refused, the ones typed under it are kept in the note.
+- A paste right after a copy waits for the copy. It pasted what the clipboard held before.
+- Quick undos after quick entries in cells with a rule take back all of them. An undo could get ahead of an
+  entry.
+- Typing over cells you just pasted no longer says that someone else changed them.
+- Hiding the open sheet opens the one beside it. Its cells stayed on the screen, and nothing could be typed.
+- The tab of a formula's own sheet leads back to it, and the formula goes on. It was saved as it was, and
+  what you typed next replaced it.
+- A formula left at an open bracket is not saved as an error, with Enter, with Tab or when you click elsewhere.
+- One Escape gives up a formula while another sheet is shown for it.
+- *All workbooks* waits until what you typed is saved, and stays when it is refused. A reload of the page
+  asks first when something is typed or was refused.
+- After *Duplicate sheet*, *Move sheet* and *Hide sheet* the cells have the keyboard.
+- An export to CSV, Parquet, Arrow or JSON that fails says why. It said nothing. One that works says so too.
+- Each sheet keeps its selection and scroll position while the workbook is open.
+- `TODAY()` and `NOW()` use the time zone of the computer when Alephgrid runs there for you alone. They used
+  UTC, so the date was wrong for some hours each day. A team server stays at UTC, or uses the zone that the
+  operator gives with `--time-zone`. A workbook that is opened again works out its date anew.
+- *Rename table* renames the table and its sheet as one step, and refuses `TRUE`, `2024` and `R1C1`.
+- A file that is not a table is refused in plain words. The message showed a path on the server.
+- The note of an error names no internal sheet, and *Go to source* is there only when it leads somewhere.
+- The chart button says what it needs, also to the keyboard, and offers Summarize.
+- After a rename that is given up the cells have the keyboard.
+- F6 stops at the find bar while it is open. The arrow keys stay in the sheet tabs when they leave a pivot
+  table. The active row in the list of sheets and in the command search has a mark that is easy to see.
+
+### Known limits
+
+- **An XLSX file exported by an editor contains the hidden formulas.** XLSX does not keep them hidden,
+  and it does not carry the people of a range.
+- A sheet password is for files and does not replace a role. Where deleting rows or columns is allowed,
+  locked cells in them are deleted too.
+- A version cannot be restored while a sheet is locked, a period is closed or a Table is connected.
+- Agents can read pivot tables but not make or change them. XLSX files get their values only.
+- XLSX files leave out waterfall, funnel, treemap, sunburst, box, pareto and gauge charts, icons, and
+  the drawing of `=SPARKLINE`. A note names the charts left out. The files have not been checked in
+  other spreadsheet programs.
+- OpenDocument files leave out allowed values, locks, charts, comments, sparklines, pictures and page
+  setup.
+- One print is at most 50,000 rows, 500,000 cells and 5,000 pages. Slicers and comment marks are not
+  printed.
+- For models that are not linear, the solver cannot prove that its answer is the best.
+- Undo does not bring back the connection of a connected Table that was converted to a range, or a
+  conversion that changed more than 64 MB of cells.
+- Labels do not follow rows that a person copies into an unlabelled Table with `INSERT ... SELECT`.
+  A kept Table gets no new labels when it is refreshed. Cells pasted from a Table that was deleted
+  while its sheet still exists keep no label.
+- Restoring a version is refused when a label is newer than the version and a column or Table was
+  renamed, or cells moved, since. A sort on that sheet can cause the refusal too.
+- On a full server where no workbook rests, a viewer may be unable to open a version.
+- On a full server, a member who keeps workbooks open in many spaces can push out the resting
+  workbooks of others. They open again when used. Limit who may create spaces.
+- Every edit still recalculates and saves all sheets of a workbook. Edits slow as its sheets grow past
+  some hundred thousand cells.
+- A mention notice does not quote the comment. It names the writer only to people who may see them.
+- The speed figures above were measured on one laptop.
+- `alephgrid extensions install` got "not found" for its download when last tried. A new S3, Iceberg or
+  Lance connection may not get the extension it needs.
+- Flight SQL still looks a host name up again after the check. Limit the server's outgoing network, as
+  docs/OPERATIONS.md describes.
+- Shared links, the commenter role, hidden formulas, versions and templates are new. They had a separate
+  security review, by reading, and every finding is fixed. Nobody outside the project has reviewed them.
+
+### Known issues
+
+These faults are known in this release. Each has an issue, and a fix is planned.
+
+#### Typing right after a command
+
+- A word typed with a pause can be cut in two after a refused insert, or after Cmd+Z during a slow sort.
+  The second half replaces the cell's value; Undo brings it back. (#134)
+- An arrow key pressed just after a click on a moving row makes the next word be dropped. (#135)
+- After keys were dropped, a click in the formula bar does not let you type again. Click a cell or press
+  Escape. (#136)
+- After keys were dropped, toolbar commands do nothing until you click a cell or press Escape, and only
+  the first one is named. (#137)
+- After closing a message with its x, the next typed word goes nowhere. Click a cell first. (#138)
+- After closing the File menu with Escape, or cancelling Data > Sort…, typing goes nowhere. Click a cell
+  first. (#139)
+- The fill handle and column resizing do nothing while a sort or insert is still running. (#140)
+- A right click followed by Escape during a sort still opens the menu. (#141)
+- *Correct* in the not-saved note keeps only the first dropped entry. The message lists them all. (#142)
+- Leaving while a save is slow can ask twice, and does not name the typed text. (#143)
+- Typing quickly on a row brought back by Undo of a delete can be dropped, with a message. (#144)
+
+#### Dates and typed values
+
+- A cell with the Text format does not keep typed text: `007` becomes 7 and long numbers lose digits.
+  (#145)
+- A filter condition on a Table's date column does not understand `4/1/27`. Use `2027-01-04`. (#163)
+- Converting a text column to dates can read `4/1/27` as the year 4. Check the preview. (#146)
+- SQL changes and webhook `update` rules store date text as it is, so `4/1/27` can become the year 4.
+  Send `2027-01-04`. (#147)
+- The format `hh:mm d/m/yy` shows the month as 0. (#148)
+- Undo of *Split text to columns* may leave a date format on an empty cell. (#149)
+- A formula that gives a date shows as a plain number in a file added to a workbook that has sheets.
+  (#151)
+- A time over 24 hours (`[h]:mm`) becomes text if you open the cell and press Enter. (#152)
+- Cells with no date format read typed dates month first. There is no region setting yet. (#153)
+- A time zone other than UTC is dropped from a date and time written to a Table:
+  `2027-01-04T14:30:00+05:30` is stored as 14:30. Send the time in UTC. (#162)
+
+#### Other
+
+- *Replace* can match a formatted number such as `$1,234.50` and change nothing. (#150)
+- In a short window the filter panel's *Apply* button can be out of reach. Typing in its search box
+  brings it back. (#164)
+- Sorting with only a filled formula column selected does nothing. Select one cell instead. (#154)
+- A pivot heading can lose its first letter in a narrow column. (#155)
+- The find bar's match count may not follow a change made in another window. (#156)
+- Very fast entry on a busy machine once gave "too many requests in flight" and lost three formulas.
+  (#157)
+- Some messages say "Pasted 1 cells." or "Moved 1 cells.". (#127)
+- On the toolbar, the Right arrow key stops at Undo while Redo is off. (#129)
+- Merging from the command palette and typing at once on a slow connection can refuse the second word.
+  (#158)
+- An emoji from an emoji picker is lost when it is the first character typed on a selected cell. (#159)
+- When the server stops, an open browser is sometimes not told why its workbook closed. No data is lost.
+  (#161)
+
 ## 0.5.1 - 2026-12-24
 
 - Sign-in tokens are checked with newer versions of the `jsonwebtoken` and `rsa` libraries. This

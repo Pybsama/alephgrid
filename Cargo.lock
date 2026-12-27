@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "alephgrid-auth"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -92,14 +92,17 @@ dependencies = [
 
 [[package]]
 name = "alephgrid-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "arrow-ipc",
+ "base64 0.22.1",
  "duckdb",
+ "flate2",
  "ironcalc",
  "proptest",
  "quick-xml",
+ "regex",
  "roaring",
  "serde",
  "serde_json",
@@ -108,11 +111,12 @@ dependencies = [
  "thiserror",
  "ts-rs",
  "zip",
+ "zstd",
 ]
 
 [[package]]
 name = "alephgrid-server"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "adbc_core",
  "adbc_driver_manager",
@@ -128,9 +132,11 @@ dependencies = [
  "clap",
  "duckdb",
  "ed25519-dalek 2.2.0",
+ "flate2",
  "futures-util",
  "getrandom 0.3.4",
  "hmac 0.12.1",
+ "iana-time-zone",
  "jsonwebtoken",
  "libc",
  "mime_guess",

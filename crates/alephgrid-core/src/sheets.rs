@@ -14,22 +14,33 @@ use ironcalc::base::{StepCell, StepDiffs, UserModel};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+pub(crate) mod audit;
+mod calculate;
 mod editing;
 mod find;
 mod format;
 mod layout;
 pub(crate) mod series;
-pub use layout::{Axis, LineSize, MergeMode, SheetLayout, GRID_COLUMN_WIDTH, GRID_ROW_HEIGHT, MAX_LAYOUT_ROWS};
-pub use find::{SheetMatches, SheetSearch, SortBy};
+pub use layout::{Axis, ColorFilter, ColorOf, RangeColors, LineSize, MergeMode, SheetLayout, GRID_COLUMN_WIDTH, GRID_ROW_HEIGHT, MAX_LAYOUT_ROWS};
+pub use find::{SheetMatches, SheetReplacePreview, SheetReplaced, SheetSearch, SortBy, SortOn};
+pub(crate) use find::MAX_LIST;
 mod links;
+mod pivots;
 mod r1c1;
+mod linebreaks;
+mod shift;
+pub(crate) mod times;
 pub(crate) mod trace;
+pub(crate) mod whatif;
 pub(crate) mod weblinks;
-pub use format::{CellStyle, StyledCell, StylePatch};
+pub(crate) use format::is_font_name;
+pub use format::{CellFormat, CellLine, CellLines, CellStyle, FormatPreview, LinePatch, LinesPatch, RowHeights, StyledCell, StylePatch};
+mod cellstyles;
+pub use cellstyles::NamedCellStyle;
 pub(crate) use format::is_hex_color;
 pub use links::{Anchor, SlotCell, LINK_SHEET, MAX_SPILL_CELLS};
 pub(crate) use links::{mentions_link_sheet, slot_input, slot_of, BLANK_CELL, BLOCK_SHEET, POINT_COLUMN};
-pub use editing::{CellArea, CellDetail, CellError, FillDirection, FormulaProblem, NamedRange, PastedCell, PasteMode};
+pub use editing::{CellArea, CellDetail, CellError, FillDirection, FormulaProblem, NamedRange, PastedBorder, PastedCell, PasteMode, PasteShape};
 
 const LANG: &str = "en";
 /// Hard cap on cells written in one go (paste, query → sheet).
@@ -113,7 +124,7 @@ pub struct SheetBlock {
     pub numbers: Vec<(u32, u32, f64)>,
 }
 
-#[derive(Debug, Clone, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, TS)]
 pub struct SheetInput {
     pub row: u32,
     pub column: u32,
@@ -130,10 +141,13 @@ pub struct SheetInput {
 
 pub struct Sheets {
     model: Option<UserModel<'static>>,
+    /// The cells whose formulas the reader holding the model now does not see. Set each time
+    /// the model is taken for reading, and cleared each time it is taken for a change.
+    pub(crate) veil: crate::sheetlocks::Veil,
     /// IronCalc keeps one history entry per primitive change; these group them into
     /// user-level steps so one paste is one undo. They cover the change in progress: once it
     /// is made, the workbook takes its entries into the undo log (see `steps.rs`).
-    undo_groups: Vec<u32>,
+    pub(crate) undo_groups: Vec<u32>,
     redo_groups: Vec<u32>,
     /// Bumped whenever the model is about to change (after validation), so a caller can
     /// tell a rejected request from a failure part-way through a change.
@@ -144,6 +158,8 @@ pub struct Sheets {
     /// Table cells made by copying one (fill, drag fill, paste) and not yet stored: the
     /// workbook stores them with these slots in the same change (see `take_copied_table_cells`).
     copied_table_cells: Vec<(u32, String)>,
+    /// Cells that moved or were copied by the change in progress, for the labels of ranges.
+    carried: Vec<crate::sheetlabels::LabelMove>,
     /// Why table cells show `#CALC!`, by slot.
     refusals: std::collections::HashMap<u32, String>,
     /// Table cells whose result is out of date, by slot (see `recalc.rs`).
@@ -157,6 +173,9 @@ pub struct Sheets {
     layouts_at_begin: Vec<u64>,
     /// The sheets' stable ids then.
     ids_at_begin: Vec<u32>,
+    /// The highest stable id a sheet of this workbook ever had, also while there is no model:
+    /// ids are never given twice, as pivots, rules, comments and undo steps are kept by them.
+    ids_used: u32,
     /// The change in progress made or dropped the model as a whole: no step describes that.
     replaced: bool,
     /// The revision of the change in progress.
@@ -165,6 +184,15 @@ pub struct Sheets {
     layouts: Vec<u64>,
     /// Worker (Python) functions, evaluated from their result cache (phase 8).
     external: Option<ironcalc::base::external::ExternalHook>,
+    /// The pivots `GETPIVOTDATA` finds (see `sheetpivots.rs`).
+    pivots: Option<ironcalc::base::PivotHook>,
+    /// Cells of locked sheets whose formulas `FORMULATEXT` does not tell (`sheetlocks.rs`).
+    hidden_formulas: Vec<ironcalc::base::HiddenFormulas>,
+    /// When formulas are calculated (see `calculation.rs`).
+    pub(crate) calculation: ironcalc::base::calculation::Calculation,
+    /// Formulas over other workbooks that an import took out, until the workbook keeps them
+    /// (see `booklinks.rs`).
+    outside: Vec<crate::booklinks::TakenLinks>,
     /// Set from outside (a deadline or cancel) to stop a running evaluation (SEC.07).
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -186,19 +214,70 @@ pub struct TypedColumn {
     pub values: Vec<Option<String>>,
 }
 
+thread_local! {
+    static HIDDEN_TOO: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While one is held, this thread also reaches hidden sheets by index: reading and writing a
+/// file is about every sheet. Those the engine keeps for itself stay out of reach.
+pub(crate) struct HiddenToo;
+
+impl HiddenToo {
+    pub(crate) fn new() -> HiddenToo {
+        HIDDEN_TOO.with(|n| n.set(n.get() + 1));
+        HiddenToo
+    }
+
+    fn takes(name: &str) -> bool {
+        HIDDEN_TOO.with(|n| n.get()) > 0 && name != LINK_SHEET && !name.starts_with(links::SPILL_PREFIX)
+    }
+}
+
+impl Drop for HiddenToo {
+    fn drop(&mut self) {
+        HIDDEN_TOO.with(|n| n.set(n.get() - 1));
+    }
+}
+
+/// The most characters a sheet's name can have, as in the files it is exported to.
+const MAX_NAME: usize = 31;
+
+/// Why `name` cannot name a sheet: the rule the sheet engine keeps, in words.
+fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("a sheet needs a name");
+    }
+    let mut odd: Vec<char> = Vec::new();
+    for c in name.chars().filter(|c| "\\/*?:[]".contains(*c)) {
+        if !odd.contains(&c) {
+            odd.push(c);
+        }
+    }
+    if !odd.is_empty() {
+        let said: Vec<String> = odd.iter().map(char::to_string).collect();
+        bail!("sheet names cannot contain {}", said.join(" or "));
+    }
+    let length = name.chars().count();
+    if length > MAX_NAME {
+        bail!("sheet names can have up to {MAX_NAME} characters; this one has {length}");
+    }
+    Ok(())
+}
+
 impl Sheets {
     pub fn from_bytes(bytes: Option<Vec<u8>>) -> Result<Sheets> {
         let model = match bytes {
             Some(b) => Some(UserModel::from_bytes(&b, LANG).map_err(|e| anyhow!("corrupt sheet data: {e}"))?),
             None => None,
         };
-        Ok(Sheets {
+        Ok(Sheets { veil: Default::default(),
             model,
             undo_groups: vec![],
             redo_groups: vec![],
             changes: 0,
             table_cells: Default::default(),
             copied_table_cells: Vec::new(),
+            carried: Vec::new(),
             refusals: Default::default(),
             waiting: Default::default(),
             waiting_cells: Default::default(),
@@ -206,10 +285,15 @@ impl Sheets {
             table_names: Vec::new(),
             layouts_at_begin: vec![],
             ids_at_begin: vec![],
+            ids_used: 0,
             replaced: false,
             stamp: 0,
             layouts: vec![],
             external: None,
+            pivots: None,
+            hidden_formulas: Vec::new(),
+            calculation: Default::default(),
+            outside: Vec::new(),
             cancel: None,
         })
     }
@@ -226,15 +310,80 @@ impl Sheets {
         self.attach();
     }
 
-    fn attach(&mut self) {
+    /// The formulas over other workbooks that the last import took out.
+    pub(crate) fn take_outside(&mut self) -> Vec<crate::booklinks::TakenLinks> {
+        std::mem::take(&mut self.outside)
+    }
+
+    /// What a cell holds, as typed.
+    pub(crate) fn typed_in(&self, index: u32, row: u32, column: u32) -> String {
+        self.model.as_ref().and_then(|m| m.get_cell_content(index, row as i32 + 1, column as i32 + 1).ok()).unwrap_or_default()
+    }
+
+    pub(crate) fn attach(&mut self) {
         if let Some(m) = self.model.as_mut() {
+            m.keep_sheet_ids(self.ids_used);
             m.set_external_functions(self.external.clone());
+            m.set_pivots(self.pivots.clone());
+            m.set_hidden_formulas(self.hidden_formulas.clone());
             // Every evaluation is bounded (SEC.07): cells read, arrays held, and a cancel.
             m.set_evaluation_limits(crate::limits::SHEET_EVALUATION_CELLS, self.cancel.clone());
+            m.set_calculation(self.calculation);
             // Nothing reads the engine's queue of changes for a remote copy: keep none (SEC.12).
             m.set_queue_changes(false);
         }
         self.guard_tables();
+    }
+
+    /// The formulas that no formula may tell, as they were stored; evaluates nothing.
+    pub(crate) fn restore_hidden_formulas(&mut self, cells: Vec<ironcalc::base::HiddenFormulas>) {
+        self.hidden_formulas = cells;
+        self.attach();
+    }
+
+    /// [`Self::restore_hidden_formulas`] after the locks changed or moved: cells that tell a
+    /// formula are worked out again, also when the workbook calculates by hand.
+    pub(crate) fn set_hidden_formulas(&mut self, cells: Vec<ironcalc::base::HiddenFormulas>) -> bool {
+        if self.hidden_formulas == cells {
+            return false;
+        }
+        self.restore_hidden_formulas(cells);
+        if !self.tells_formulas() {
+            return false;
+        }
+        self.clear_cancel();
+        if let Some(m) = self.model.as_mut() {
+            m.calculate_now();
+        }
+        self.changes += 1;
+        true
+    }
+
+    pub(crate) fn hidden_formulas(&self) -> Vec<ironcalc::base::HiddenFormulas> {
+        self.hidden_formulas.clone()
+    }
+
+    /// Whether some formula of the sheets reads the text of another.
+    pub(crate) fn tells_formulas(&self) -> bool {
+        let tells = |f: &str| f.to_ascii_uppercase().contains("FORMULATEXT");
+        self.table_cells.values().any(|f| tells(f)) || self.model.as_ref().is_some_and(|m| {
+            let book = &m.get_model().workbook;
+            book.defined_names.iter().any(|n| tells(&n.formula)) || book.worksheets.iter().any(|w| w.shared_formulas.iter().any(|f| tells(f)))
+        })
+    }
+
+    /// Take `zone` as the one of `TODAY()` and `NOW()`, and work the sheets out again when they
+    /// use them: the day they were saved on can be over. Not a change of the workbook: it is
+    /// stored with the next one.
+    pub(crate) fn follow_clock(&mut self, zone: &str) -> Result<()> {
+        let Some(m) = self.model.as_mut() else { return Ok(()) };
+        m.follow_timezone(zone).map_err(|e| anyhow!(e))?;
+        let tells = |f: &str| { let f = f.to_ascii_uppercase(); f.contains("TODAY(") || f.contains("NOW(") };
+        let book = &m.get_model().workbook;
+        if book.defined_names.iter().any(|n| tells(&n.formula)) || book.worksheets.iter().any(|w| w.shared_formulas.iter().any(|f| tells(f))) {
+            self.reevaluate();
+        }
+        Ok(())
     }
 
     /// Evaluate every formula again (worker results arrived). No input changes, nothing
@@ -266,6 +415,18 @@ impl Sheets {
     /// After a change: give new worksheets a layout.
     pub fn finish(&mut self) {
         self.settle_layouts();
+    }
+
+    /// Values of `source` are now in `target` as well, or instead: labels go along.
+    pub(crate) fn carry_values(&mut self, index: u32, source: CellArea, target: CellArea, along: crate::sheetlabels::Along) -> Result<()> {
+        let sheet = self.sheet_id(index)?;
+        self.carried.push(crate::sheetlabels::LabelMove::Copy { sheet, source, target, along });
+        Ok(())
+    }
+
+    /// What moved or was copied since the last call.
+    pub(crate) fn take_carried(&mut self) -> Vec<crate::sheetlabels::LabelMove> {
+        std::mem::take(&mut self.carried)
     }
 
     /// What the change in progress did, taken out of the engine's history for the undo log.
@@ -346,12 +507,21 @@ impl Sheets {
         self.layouts = vec![self.stamp; n];
     }
 
+    /// A sheet was put in at `index`: it and every later position hold another sheet than before.
+    /// Earlier positions keep their layout, so what is on its way to them is still taken.
+    fn moved_from(&mut self, index: u32) {
+        self.settle_layouts();
+        for l in self.layouts.iter_mut().skip(index as usize) {
+            *l = self.stamp;
+        }
+    }
+
     /// Refuse with [`Conflict`](crate::Conflict) unless sheet `index` still has layout
     /// `expected`.
     pub fn expect_layout(&self, index: u32, expected: u64) -> Result<()> {
         self.check_index(index)?;
         if self.layout_of(index) != expected {
-            let name = self.info(index).map(|i| i.name).unwrap_or_default();
+            let name = self.name_of(index).unwrap_or_default();
             bail!(crate::Conflict::moved(format!(
                 "rows, columns or cells of sheet {name:?} were inserted, deleted or moved since you read them (or the sheet's position changed); refresh and try again"
             )));
@@ -458,6 +628,30 @@ impl Sheets {
         self.every_sheet().into_iter().map(|(id, _)| id).collect()
     }
 
+    /// The highest stable id a sheet has or had.
+    pub(crate) fn ids_used(&self) -> u32 {
+        self.model.as_ref().map_or(0, |m| m.sheet_ids_used()).max(self.ids_used)
+    }
+
+    /// Give new sheets ids above `used`.
+    pub(crate) fn keep_ids(&mut self, used: u32) {
+        self.ids_used = self.ids_used.max(used);
+        self.attach();
+    }
+
+    /// Take the place of `earlier` in revision `stamp`: whoever waits for a change to commit sees
+    /// that there is one. Any position may hold another sheet or other cells now.
+    pub(crate) fn continue_from(&mut self, earlier: &Sheets, stamp: u64) {
+        self.changes = earlier.changes + 1;
+        self.stamp = stamp;
+        self.moved_all();
+    }
+
+    /// Every sheet by index: id, name, and whether it is hidden.
+    pub(crate) fn tabs(&self) -> crate::sheetlocks::Tabs {
+        self.model.as_ref().map(|m| m.get_model().workbook.worksheets.iter().map(|w| (w.sheet_id, w.name.clone(), w.state != ironcalc::base::types::SheetState::Visible)).collect()).unwrap_or_default()
+    }
+
     /// Id and name of every sheet by index, hidden ones included ([`Self::list`] leaves them out).
     pub(crate) fn every_sheet(&self) -> Vec<(u32, String)> {
         self.model.as_ref().map(|m| m.get_model().workbook.worksheets.iter().map(|w| (w.sheet_id, w.name.clone())).collect()).unwrap_or_default()
@@ -528,7 +722,7 @@ impl Sheets {
 
     /// Only visible sheets can be addressed; the link sheet (see `links.rs`) is internal.
     fn check_index(&self, index: u32) -> Result<()> {
-        let visible = self.model()?.get_worksheets_properties().get(index as usize).is_some_and(|p| p.state == "visible");
+        let visible = self.model()?.get_worksheets_properties().get(index as usize).is_some_and(|p| p.state == "visible" || HiddenToo::takes(&p.name));
         if !visible {
             bail!("unknown sheet {index}");
         }
@@ -540,30 +734,51 @@ impl Sheets {
         m.get_worksheets_properties()
             .into_iter()
             .enumerate()
-            .filter(|(_, p)| p.state == "visible")
-            .map(|(i, p)| {
-                let (rows, columns) = used_size(m, i as u32);
-                let ws = m.get_model().workbook.worksheet(i as u32).ok();
-                let frozen_columns = ws.map(|w| w.frozen_columns.max(0) as u32).unwrap_or(0);
-                let frozen_rows = ws.map(|w| w.frozen_rows.max(0) as u32).unwrap_or(0);
-                let color = ws.and_then(|w| format::rgb(&w.color));
-                let id = ws.map(|w| w.sheet_id).unwrap_or(0);
-                SheetInfo { index: i as u32, id, name: p.name, rows, columns, layout: self.layout_of(i as u32), frozen_columns, frozen_rows, color, tables: None }
-            })
+            .filter(|(_, p)| p.state == "visible" || HiddenToo::takes(&p.name))
+            .map(|(i, p)| self.describe(m, i as u32, p.name))
             .collect()
     }
 
+    /// A sheet as [`Self::list`] tells it. Its size walks every cell it holds: for the name
+    /// alone there is [`Self::name_of`].
+    fn describe(&self, m: &UserModel<'static>, index: u32, name: String) -> SheetInfo {
+        let (rows, columns) = used_size(m, index);
+        let ws = m.get_model().workbook.worksheet(index).ok();
+        let frozen_columns = ws.map(|w| w.frozen_columns.max(0) as u32).unwrap_or(0);
+        let frozen_rows = ws.map(|w| w.frozen_rows.max(0) as u32).unwrap_or(0);
+        let color = ws.and_then(|w| format::rgb(&w.color));
+        let id = ws.map(|w| w.sheet_id).unwrap_or(0);
+        SheetInfo { index, id, name, rows, columns, layout: self.layout_of(index), frozen_columns, frozen_rows, color, tables: None }
+    }
+
+    /// One sheet of [`Self::list`]; the others are not measured.
     pub fn info(&self, index: u32) -> Result<SheetInfo> {
-        self.list().into_iter().find(|s| s.index == index).ok_or_else(|| anyhow!("unknown sheet {index}"))
+        let name = self.name_of(index)?;
+        Ok(self.describe(self.model()?, index, name))
+    }
+
+    /// The name of a sheet that can be addressed, without looking at its cells.
+    pub fn name_of(&self, index: u32) -> Result<String> {
+        self.model
+            .as_ref()
+            .and_then(|m| m.get_worksheets_properties().into_iter().nth(index as usize))
+            .filter(|p| p.state == "visible" || HiddenToo::takes(&p.name))
+            .map(|p| p.name)
+            .ok_or_else(|| anyhow!("unknown sheet {index}"))
     }
 
     pub fn create(&mut self, name: &str) -> Result<SheetInfo> {
         let name = name.trim();
+        if !name.is_empty() {
+            check_name(name)?;
+        }
         let mut entries = 0;
         self.changes += 1;
         let index = match &mut self.model {
             None => {
-                self.model = Some(UserModel::new_empty("workbook", "en", "UTC", LANG).map_err(|e| anyhow!(e))?);
+                let mut model = ironcalc::base::Model::new_empty("workbook", "en", crate::clock::zone(), LANG).map_err(|e| anyhow!(e))?;
+                model.number_sheets_after(self.ids_used);
+                self.model = Some(UserModel::from_model(model));
                 self.attach();
                 self.replaced = true;
                 self.undo_groups.clear();
@@ -620,8 +835,9 @@ impl Sheets {
     pub fn rename(&mut self, index: u32, name: &str) -> Result<()> {
         self.check_index(index)?;
         let name = name.trim();
-        if name.is_empty() {
-            bail!("sheet name cannot be empty");
+        check_name(name)?;
+        if self.unique_name(name, index) != name {
+            bail!("there is already a sheet named “{name}”");
         }
         let n = self.rename_raw(index, name)?;
         self.record(n);
@@ -637,6 +853,7 @@ impl Sheets {
             }
             // IronCalc needs at least one worksheet; drop the whole model instead.
             self.changes += 1;
+            self.ids_used = self.ids_used();
             self.model = None;
             self.replaced = true;
             self.undo_groups.clear();
@@ -664,6 +881,11 @@ impl Sheets {
     /// The cells of a range; rows and columns past the grid's edge are left out.
     pub fn fetch_from(&self, index: u32, row_start: u32, row_count: u32, column_start: u32, column_count: u32) -> Result<SheetBlock> {
         self.check_index(index)?;
+        self.fetch_any(index, row_start, row_count, column_start, column_count)
+    }
+
+    /// [`Self::fetch_from`] of a sheet that may be hidden: the caller names it by its stable id.
+    pub(crate) fn fetch_any(&self, index: u32, row_start: u32, row_count: u32, column_start: u32, column_count: u32) -> Result<SheetBlock> {
         let m = self.model()?;
         let ws = m.get_model().workbook.worksheet(index).map_err(|e| anyhow!(e))?;
         // Clamp before allocating: rows by the fetch limits for this width, the range at
@@ -676,6 +898,7 @@ impl Sheets {
         let mut stale = Vec::new();
         let mut numbers = Vec::new();
         let waiting = self.waiting_cells();
+        let own_font = self.own_font();
         for r in row_start..end {
             let mut out: Vec<Option<SheetCell>> = Vec::new();
             let mut any = false;
@@ -684,13 +907,13 @@ impl Sheets {
                 let Some(ci) = column.checked_sub(column_start).filter(|i| *i < columns) else { continue };
                 let (row, col) = (r as i32 + 1, c);
                 if let Ok(st) = m.get_cell_style(index, row, col) {
-                    let style = CellStyle::of(&st);
+                    let style = CellStyle::of(&st).beside(&own_font);
                     if !style.is_default() {
                         styles.push(StyledCell { row: r, column, style });
                     }
                 }
                 let display = m.get_formatted_cell_value(index, row, col).unwrap_or_default();
-                let content = m.get_cell_content(index, row, col).unwrap_or_default();
+                let content = self.seen_content(index, row, col);
                 if !waiting.is_empty() && waiting.contains(&(index, row, col)) {
                     stale.push((r, column));
                 }
@@ -723,6 +946,22 @@ impl Sheets {
         Ok(SheetBlock { row_start, rows, layout: self.layout_of(index), column_start, styles, stale, numbers })
     }
 
+    /// The cells of a block that a formula elsewhere fills with its result.
+    pub(crate) fn spilled(&self, index: u32, r0: u32, c0: u32, r1: u32, c1: u32) -> Result<std::collections::HashSet<(u32, u32)>> {
+        self.check_index(index)?;
+        let ws = self.model()?.get_model().workbook.worksheet(index).map_err(|e| anyhow!(e))?;
+        let mut out = std::collections::HashSet::new();
+        for r in r0..=r1.min(MAX_ROWS - 1) {
+            for (c, cell) in ws.sheet_data.cells_in_row(r as i32 + 1) {
+                let column = (c - 1) as u32;
+                if (c0..=c1).contains(&column) && matches!(&*cell, ironcalc::base::types::Cell::SpillCell { .. }) {
+                    out.insert((r, column));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Write cell inputs as one undoable step. Every coordinate is validated before the
     /// first change; if IronCalc still fails part-way, the caller (`Workbook::with_sheets`)
     /// restores the last saved model, so a batch is all-or-nothing.
@@ -731,18 +970,20 @@ impl Sheets {
         // the sheet engine would read blanks there. Copies, imports and replaced text are
         // looked through afterwards (`Workbook::sync_links`).
         #[cfg(debug_assertions)]
-        if let Ok(info) = self.info(index) {
+        if let Ok(name) = self.name_of(index) {
             for i in inputs {
-                debug_assert!(!self.reads_table_area(&info.name, &i.value), "an unrouted formula reached the sheet engine: {}", i.value);
+                debug_assert!(!self.reads_table_area(&name, &i.value), "an unrouted formula reached the sheet engine: {}", i.value);
             }
         }
-        self.set_inputs(index, inputs, &[])
+        self.set_inputs(index, inputs, &[], true)
     }
 
     /// [`Sheets::set`], except that inputs flagged in `never_formula` that IronCalc stores as
     /// a formula (`+A1`, `-a:B`) are written as text instead, before anything is evaluated:
     /// evaluating such an accidental formula could refuse the whole edit (a range too large).
-    fn set_inputs(&mut self, index: u32, inputs: &[SheetInput], never_formula: &[bool]) -> Result<()> {
+    /// `typed`: the values are as a person types them, so a time of day becomes one. The values
+    /// flagged in `never_formula` are pasted or copied, not text, and read the same way.
+    fn set_inputs(&mut self, index: u32, inputs: &[SheetInput], never_formula: &[bool], typed: bool) -> Result<()> {
         self.check_index(index)?;
         if inputs.is_empty() {
             return Ok(());
@@ -766,6 +1007,21 @@ impl Sheets {
         let result = (|| -> Result<()> {
             for (k, i) in inputs.iter().enumerate() {
                 let (row, column) = (i.row as i32 + 1, i.column as i32 + 1);
+                let time = (typed || never_formula.get(k) == Some(&true)) && i.value.contains(':');
+                let now = if time { m.get_cell_style(index, row, column).map_err(|e| anyhow!(e))?.num_fmt } else { String::new() };
+                if let Some((value, format)) = time.then(|| times::typed_time(&i.value, ironcalc::base::formatter::format::is_day_first_date_format(&now))).flatten() {
+                    // In a cell of text it stays text.
+                    if now != "@" {
+                        m.set_user_input(index, row, column, &format!("{value}")).map_err(|e| anyhow!("{}{}: {e}", column_name(i.column), i.row + 1))?;
+                        entries += 1;
+                        if !ironcalc::base::formatter::lexer::is_likely_date_number_format(&now) {
+                            let cell = ironcalc::base::expressions::types::Area { sheet: index, row, column, width: 1, height: 1 };
+                            m.update_range_style(&cell, "num_fmt", &format).map_err(|e| anyhow!(e))?;
+                            entries += 1;
+                        }
+                        continue;
+                    }
+                }
                 m.set_user_input(index, row, column, &i.value).map_err(|e| anyhow!("{}{}: {e}", column_name(i.column), i.row + 1))?;
                 entries += 1;
                 if never_formula.get(k) == Some(&true) && m.get_cell_content(index, row, column).is_ok_and(|c| c.starts_with('=')) {
@@ -805,7 +1061,7 @@ impl Sheets {
         let plain: Vec<SheetInput> = inputs
             .iter()
             .map(|(i, text)| {
-                if *text && i.value.starts_with(['=', '+', '-']) {
+                if *text && (i.value.starts_with(['=', '+', '-']) || reads_as_value(&i.value)) {
                     SheetInput { value: format!("'{}", i.value), ..i.clone() }
                 } else {
                     i.clone()
@@ -813,7 +1069,7 @@ impl Sheets {
             })
             .collect();
         let never_formula: Vec<bool> = inputs.iter().map(|(i, text)| !*text && !i.value.starts_with('=')).collect();
-        self.set_inputs(index, &plain, &never_formula)?;
+        self.set_inputs(index, &plain, &never_formula, false)?;
         let m = self.model()?;
         let fix: Vec<SheetInput> = inputs
             .iter()
@@ -827,12 +1083,31 @@ impl Sheets {
             .map(|(i, _)| SheetInput { value: format!("'{}", i.value), base: None, ..i.clone() })
             .collect();
         if !fix.is_empty() {
-            self.set_inputs(index, &fix, &[])?;
+            self.set_inputs(index, &fix, &[], false)?;
             // Both writes form one user step.
             let second = self.undo_groups.pop().unwrap_or(0);
             if let Some(first) = self.undo_groups.last_mut() {
                 *first += second;
             }
+        }
+        Ok(())
+    }
+
+    /// Give cells that took a date as its number the format it was shown in. A format
+    /// that a person gave a cell stays. Cells below each other with one format are done together.
+    pub(crate) fn follow_dates(&mut self, index: u32, mut dates: Vec<(u32, u32, String)>) -> Result<()> {
+        let m = self.model_mut()?;
+        dates.retain(|(r, c, _)| m.get_cell_style(index, *r as i32 + 1, *c as i32 + 1).is_ok_and(|s| s.num_fmt.eq_ignore_ascii_case("general")));
+        dates.sort_unstable_by_key(|(r, c, _)| (*c, *r));
+        let mut entries = 0;
+        for run in dates.chunk_by(|a, b| a.1 == b.1 && a.0 + 1 == b.0 && a.2 == b.2) {
+            let (row, column, code) = &run[0];
+            let area = ironcalc::base::expressions::types::Area { sheet: index, row: *row as i32 + 1, column: *column as i32 + 1, width: 1, height: run.len() as i32 };
+            m.update_range_style(&area, "num_fmt", code).map_err(|e| anyhow!(e))?;
+            entries += 1;
+        }
+        if entries > 0 {
+            self.record(entries);
         }
         Ok(())
     }
@@ -938,11 +1213,22 @@ impl Sheets {
         let bytes = std::fs::read(path)?;
         check_xlsx_size(&bytes)?;
         let mut warnings = xlsx_part_warnings(&bytes);
+        let (books, calculation) = crate::xlsxparts::outside_and_calculation(&bytes);
         let bytes = crate::xlsxparts::without_comments(&bytes)?.unwrap_or(bytes);
-        let mut workbook = ironcalc::import::load_from_xlsx_bytes(&bytes, &name, "en", "UTC")
-            .map_err(|e| anyhow!("could not read xlsx: {e}"))?;
+        let (mut workbook, left_out) = unless_it_stops(|| {
+            let mut workbook = ironcalc::import::load_from_xlsx_bytes(&bytes, &name, "en", crate::clock::zone())
+                .map_err(|e| anyhow!("could not read xlsx: {e}"))?;
+            let left_out = crate::xlsxstyles::mend(&mut workbook);
+            crate::xlsxstyles::read(&bytes, &mut workbook.styles);
+            Ok((workbook, left_out))
+        })?;
+        if left_out > 0 {
+            warnings.push(format!("{left_out} number format{} longer than 1,000 characters {} left out: the cells show plain numbers.", if left_out == 1 { "" } else { "s" }, if left_out == 1 { "was" } else { "were" }));
+        }
         drop(bytes);
         weblinks::drop_script_links(&mut workbook);
+        // The page setup of each sheet keeps these (`xlsxpage.rs`); they are no names of cells.
+        workbook.defined_names.retain(|n| !crate::xlsxpage::is_print_name(&n.name));
         let cells: usize = workbook.worksheets.iter().map(|w| w.sheet_data.cells().count()).sum();
         if cells > crate::limits::XLSX_MAX_CELLS {
             bail!(crate::limits::TooLarge(format!(
@@ -951,12 +1237,21 @@ impl Sheets {
             )));
         }
         check_shared_text(&workbook)?;
-        let mut imported = ironcalc::base::Model::from_workbook(workbook, LANG).map_err(|e| anyhow!(e))?;
+        // Nothing here reads another workbook: the cells that did hold their last values.
+        let taken = workbook.formulas_to_values(crate::booklinks::reads_outside);
+        let sheet_names: Vec<String> = workbook.worksheets.iter().map(|w| w.name.clone()).collect();
+        self.outside = crate::booklinks::record(taken, &sheet_names, &books);
+        let mut imported = unless_it_stops(|| ironcalc::base::Model::from_workbook(workbook, LANG).map_err(|e| anyhow!(e)))?;
         if let Some(only) = only {
             warnings.extend(keep_sheets(&mut imported, only)?);
         }
+        // The file's own ids say nothing here, and may be ids that sheets of this workbook had.
+        imported.number_sheets_after(self.ids_used());
         let mut imported = UserModel::from_model(imported);
         imported.set_evaluation_limits(crate::limits::SHEET_EVALUATION_CELLS, self.cancel.clone());
+        // Calculated once whatever the file says: not every program writes results.
+        let calculation: ironcalc::base::calculation::Calculation = if self.model.is_none() { calculation.unwrap_or_default().into() } else { self.calculation };
+        imported.set_calculation(ironcalc::base::calculation::Calculation { manual: false, ..calculation });
         imported.evaluate();
         if let Some(reason) = imported.evaluation_stopped() {
             bail!(crate::limits::TooLarge(format!("this .xlsx could not be calculated: {reason}")));
@@ -965,6 +1260,7 @@ impl Sheets {
         if self.model.is_none() {
             self.changes += 1;
             self.model = Some(imported);
+            self.calculation = calculation;
             self.attach();
             self.replaced = true;
             self.undo_groups.clear();
@@ -997,21 +1293,30 @@ impl Sheets {
         let mut created = Vec::new();
         for (i, target) in targets.into_iter().enumerate() {
             let ws = imported.get_model().workbook.worksheet(i as u32).map_err(|e| anyhow!(e))?;
-            let mut inputs = Vec::new();
-            for (row, col, _) in ws.sheet_data.cells() {
-                if let Ok(content) = imported.get_cell_content(i as u32, row, col) {
-                    if !content.is_empty() {
-                        inputs.push(SheetInput { row: row as u32 - 1, column: col as u32 - 1, value: content, base: None });
+            let (mut inputs, mut dates) = (Vec::new(), Vec::new());
+            for (row, col, cell) in ws.sheet_data.cells() {
+                // What the cell holds, and not what it shows: `4/1/27` may be read as another day here.
+                let Ok((value, text)) = imported.get_cell_content_to_carry(i as u32, row, col) else { continue };
+                if value.is_empty() {
+                    continue;
+                }
+                let (row, column) = (row as u32 - 1, col as u32 - 1);
+                if matches!(*cell, ironcalc::base::types::Cell::NumberCell { .. }) {
+                    let code = imported.get_cell_style(i as u32, row as i32 + 1, col).map_err(|e| anyhow!(e))?.num_fmt;
+                    if is_likely_date_number_format(&code) {
+                        dates.push((row, column, code));
                     }
                 }
+                inputs.push((SheetInput { row, column, value, base: None }, text));
             }
-            self.set_inputs(target, &inputs, &[])?;
+            self.set_values(target, &inputs)?;
+            self.follow_dates(target, dates)?;
             created.push(self.info(target)?);
         }
         // The whole import is one undo step.
         let total: u32 = self.undo_groups.drain(groups_before..).sum();
         self.record(total);
-        warnings.push("Cell values and formulas were copied into new sheets; formatting is kept only when importing into a workbook without sheets.".into());
+        warnings.push("Cell values and formulas were copied into new sheets; only the date formats of the formatting are kept. All of it is kept when importing into a workbook without sheets.".into());
         Ok((created, warnings))
     }
 
@@ -1023,14 +1328,22 @@ impl Sheets {
 
     /// The sheets an .xlsx file would add, and its compatibility notes, without importing.
     pub fn preview_xlsx(path: &std::path::Path) -> Result<(Vec<SheetInfo>, Vec<String>)> {
-        let mut scratch = Sheets::from_bytes(None)?;
-        scratch.import_xlsx(path)
+        unless_it_stops(|| {
+            let mut read = Sheets::from_bytes(None)?;
+            let (sheets, mut warnings) = read.import_xlsx(path)?;
+            // Rows an export left out are nowhere in the file: say so before it is taken in.
+            warnings.splice(0..0, crate::xlsx::cut_tables(&read));
+            Ok((sheets, warnings))
+        })
     }
 
     /// Without the internal link sheet. Table cells (F.09), which other spreadsheets cannot
     /// compute, are written as their current values; each one is listed in the returned
     /// notes, so the replacement is never silent.
     pub fn export_xlsx(&self, path: &std::path::Path) -> Result<Vec<String>> {
+        if !self.veil.is_empty() {
+            return self.export_xlsx_cached(path, &[]);
+        }
         self.export_model(self.model()?, path)
     }
 
@@ -1058,12 +1371,52 @@ impl Sheets {
         out
     }
 
+    /// Whether the formula of a cell (from 1) is kept from the reader holding the model.
+    pub(crate) fn is_veiled(&self, index: u32, row: i32, column: i32) -> bool {
+        if self.veil.is_empty() {
+            return false;
+        }
+        let id = self.model.as_ref().and_then(|m| m.get_model().workbook.worksheet(index).ok()).map(|w| w.sheet_id);
+        id.is_none_or(|id| self.veil.covers(id, row as u32 - 1, column as u32 - 1))
+    }
+
+    /// What was typed into a cell (from 1), as the reader holding the model may see it: a hidden
+    /// formula is its value.
+    pub(crate) fn seen_content(&self, index: u32, row: i32, column: i32) -> String {
+        let Some(m) = self.model.as_ref() else { return String::new() };
+        let content = m.get_cell_content(index, row, column).unwrap_or_default();
+        if content.starts_with('=') && self.is_veiled(index, row, column) {
+            return m.get_formatted_cell_value(index, row, column).unwrap_or_default();
+        }
+        content
+    }
+
+    /// Every hidden formula, as [`Self::cells_calling`], and the cells its result fills.
+    fn veiled_cells(&self) -> Vec<(u32, i32, i32, String)> {
+        let Some(m) = self.model.as_ref().filter(|_| !self.veil.is_empty()) else { return vec![] };
+        let mut out = Vec::new();
+        for (i, ws) in m.get_model().workbook.worksheets.iter().enumerate() {
+            for (row, column, cell) in ws.sheet_data.cells() {
+                let anchor = match &*cell {
+                    ironcalc::base::types::Cell::SpillCell { a, .. } => *a,
+                    _ => (row, column),
+                };
+                if self.is_veiled(i as u32, anchor.0, anchor.1) && m.get_cell_content(i as u32, anchor.0, anchor.1).is_ok_and(|c| c.starts_with('=')) {
+                    out.push((i as u32, row, column, "a hidden formula".to_string()));
+                }
+            }
+        }
+        // The first cell of a result comes first: writing it frees the cells beside it.
+        out.sort_by_key(|(i, r, c, _)| (*i, *r, *c));
+        out
+    }
+
     /// Cells whose formula calls `name` outside quoted text: (sheet name, address,
     /// formula), the first `limit` of them, and how many there are.
     pub fn cells_using(&self, name: &str, limit: usize) -> (Vec<(String, String, String)>, usize) {
         let Ok(m) = self.model() else { return (vec![], 0) };
         let props = m.get_worksheets_properties();
-        let all: Vec<_> = self.cells_calling(&[name.to_uppercase()]).into_iter().filter(|(_, _, _, f)| crate::functions::formula_calls(f, name)).collect();
+        let all: Vec<_> = self.cells_calling(&[name.to_uppercase()]).into_iter().filter(|(i, row, column, f)| crate::functions::formula_calls(f, name) && !self.is_veiled(*i, *row, *column)).collect();
         let count = all.len();
         let cells = all
             .into_iter()
@@ -1078,8 +1431,12 @@ impl Sheets {
     pub fn export_xlsx_cached(&self, path: &std::path::Path, functions: &[String]) -> Result<Vec<String>> {
         let m = self.model()?;
         let mut copy = UserModel::from_bytes(&m.to_bytes(), LANG).map_err(|e| anyhow!(e))?;
+        copy.set_hidden_formulas(self.hidden_formulas.clone());
         let mut notes = Vec::new();
-        for (i, row, column, formula) in self.cells_calling(functions) {
+        let mut as_values = self.veiled_cells();
+        let calling = if functions.is_empty() { vec![] } else { self.cells_calling(functions) };
+        as_values.extend(calling.into_iter().filter(|(i, r, c, _)| !self.is_veiled(*i, *r, *c)));
+        for (i, row, column, formula) in as_values {
             let shown = m.get_formatted_cell_value(i, row, column).unwrap_or_default();
             let value = match (m.get_cell_type(i, row, column), m.get_model().get_cell_value_by_index(i, row, column)) {
                 (Ok(CellType::ErrorValue), _) => shown.clone(),
@@ -1107,6 +1464,7 @@ impl Sheets {
             None => ironcalc::export::save_xlsx_to_writer(m.get_model(), file),
             Some(i) => {
                 let mut copy = UserModel::from_bytes(&m.to_bytes(), LANG).map_err(|e| anyhow!(e))?;
+                copy.set_hidden_formulas(self.hidden_formulas.clone());
                 for placed in self.slot_cells() {
                     let Some((index, _)) = self.visible_sheet(&placed.cell.sheet) else { continue };
                     let (row, column) = (placed.cell.row as i32, placed.cell.column as i32);
@@ -1119,7 +1477,7 @@ impl Sheets {
                         _ => String::new(),
                     };
                     let content = m.get_cell_content(index, row, column).unwrap_or_default();
-                    let formula = self.shown_input(index, content.clone());
+                    let formula = if self.is_veiled(index, row, column) { "in a hidden cell".to_string() } else { self.shown_input(index, content.clone()) };
                     // A table result: every spilled cell becomes its value.
                     let (rows, columns) = if content.ends_with('#') {
                         let spill = m.get_worksheets_properties().iter().position(|p| p.name == format!("{}{}", links::SPILL_PREFIX, placed.slot));
@@ -1170,20 +1528,16 @@ impl Sheets {
         Ok(notes)
     }
 
-    /// What an XLSX export of the sheets cannot keep (F.13), one note per finding, without
-    /// writing a file the user sees: table cells exported as values, dynamic arrays that need
+    /// The formulas of the sheets that Excel reads in another way: dynamic arrays that need
     /// Excel 365/2021 to spill, and functions Excel does not have.
-    pub fn xlsx_compatibility(&self) -> Result<Vec<String>> {
-        let path = std::env::temp_dir().join(format!("alephgrid-compat-{}-{}.xlsx", std::process::id(), crate::storage::now_ms()));
-        let notes = self.export_xlsx(&path);
-        let _ = std::fs::remove_file(&path);
-        let mut notes = notes?;
+    pub(crate) fn formulas_for_excel(&self) -> Result<Vec<String>> {
+        let mut notes = Vec::new();
         let m = self.model()?;
         for info in self.list() {
             let Ok(ws) = m.get_model().workbook.worksheet(info.index) else { continue };
             for (row, column, cell) in ws.sheet_data.cells() {
                 let array = matches!(*cell, ironcalc::base::types::Cell::ArrayFormula { .. });
-                if !array && !matches!(*cell, ironcalc::base::types::Cell::CellFormula { .. }) {
+                if !array && !matches!(*cell, ironcalc::base::types::Cell::CellFormula { .. }) || self.is_veiled(info.index, row, column) {
                     continue;
                 }
                 let content = m.get_cell_content(info.index, row, column).unwrap_or_default();
@@ -1218,14 +1572,24 @@ impl Sheets {
         if info.rows < 2 {
             bail!("the sheet needs a header row and at least one data row");
         }
+        self.typed_columns_in(index, &CellArea { row: 0, column: 0, rows: info.rows, columns: info.columns }, true)
+    }
+
+    /// [`Self::typed_columns`] of a range, whose first row names the columns when `header`.
+    pub(crate) fn typed_columns_in(&self, index: u32, info: &CellArea, named: bool) -> Result<Vec<TypedColumn>> {
+        if info.rows <= named as u32 || info.columns == 0 {
+            bail!("the range needs {}at least one row with data", if named { "a header row and " } else { "" });
+        }
         if info.rows as u64 * info.columns as u64 > MAX_CONVERT_CELLS {
-            bail!("the used range is too large to convert ({} rows × {} columns)", info.rows, info.columns);
+            bail!("the range is too large to convert ({} rows × {} columns)", info.rows, info.columns);
         }
         let m = self.model()?;
         let model = m.get_model();
         let ws = model.workbook.worksheet(index).map_err(|e| anyhow!(e))?;
         let width = info.columns as usize;
-        let data_rows = info.rows as usize - 1;
+        let data_rows = info.rows as usize - named as usize;
+        // The first row with data, and the first column, from 1.
+        let (top, left) = ((info.row + 1 + named as u32) as i32, info.column as i32 + 1);
         #[derive(Clone)]
         enum Cell {
             Empty,
@@ -1235,14 +1599,14 @@ impl Sheets {
         }
         let mut cells: Vec<Vec<Cell>> = vec![vec![Cell::Empty; data_rows]; width];
         let mut header: Vec<String> = vec![String::new(); width];
-        for r in 1..=info.rows as i32 {
+        for r in info.row as i32 + 1..=(info.row + info.rows) as i32 {
             for (c, _) in ws.sheet_data.cells_in_row(r) {
-                let ci = (c - 1) as usize;
+                let ci = (c - left) as usize;
                 if ci >= width {
                     continue;
                 }
                 let display = m.get_formatted_cell_value(index, r, c).unwrap_or_default();
-                if r == 1 {
+                if r < top {
                     header[ci] = display;
                     continue;
                 }
@@ -1257,7 +1621,7 @@ impl Sheets {
                     (_, Ok(CellValue::String(_))) => Cell::Text(display),
                     _ => Cell::Empty,
                 };
-                cells[ci][r as usize - 2] = cell;
+                cells[ci][(r - top) as usize] = cell;
             }
         }
         let names = column_names(&header);
@@ -1298,21 +1662,27 @@ impl Sheets {
 
 /// Parts of an .xlsx package that sheets do not carry over, by package path prefix.
 const UNSUPPORTED_PARTS: &[(&str, &str)] = &[
-    ("xl/charts/", "Charts are not shown and are left out when you export."),
     ("xl/pivotTables/", "Pivot tables were imported as their last calculated values; they no longer refresh."),
-    ("xl/drawings/", "Shapes and drawings are not shown and are left out when you export. PNG, JPEG, GIF and WebP pictures are kept."),
+    ("xl/drawings/", "Rectangles, ellipses, lines, arrows, callouts and text boxes are kept, and so are charts and PNG, JPEG, GIF and WebP pictures. Other shapes and grouped ones are left out."),
     ("xl/vbaProject.bin", "Macros (VBA) were ignored; Alephgrid never runs them."),
-    ("xl/externalLinks/", "Links to other workbooks were not followed; their cells keep the last saved values."),
+    ("xl/externalLinks/", "Links to other workbooks are not followed; their cells keep the last saved values, and Links lists them."),
     ("xl/connections.xml", "Data connections and queries were ignored."),
-    ("xl/threadedComments/", "Threaded comments were not imported."),
     ("xl/slicers/", "Slicers were not imported."),
 ];
+
+/// Read part of a file. The reader is a library, and a file can hold what it does not expect:
+/// where it stops without an answer, this says so in words for the person whose file it is.
+fn unless_it_stops<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| {
+        Err(anyhow!("something in this file cannot be read here, so nothing was brought in. Open it in the program it comes from, save it again as .xlsx, and try that file; or bring in one sheet of it as CSV"))
+    })
+}
 
 /// Refuse an .xlsx before it is parsed when its parts would expand beyond what a sheet
 /// import may hold (SEC.08): the archive must state its sizes, and they must stay within
 /// [`crate::limits::XLSX_MAX_EXPANDED_BYTES`] and a ratio of the file's own size.
 pub(crate) fn check_xlsx_size(bytes: &[u8]) -> Result<()> {
-    let archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| anyhow!("could not read xlsx: {e}"))?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| anyhow!("could not read xlsx: {e}"))?;
     let Some(expanded) = archive.decompressed_size() else {
         bail!("could not read xlsx: the archive does not state the size of its parts");
     };
@@ -1325,7 +1695,80 @@ pub(crate) fn check_xlsx_size(bytes: &[u8]) -> Result<()> {
             cap >> 20
         )));
     }
+    // What the archive states can be wrong, and its text says little about the memory it takes:
+    // the parts are read through once, without keeping them, before a tree is built of any.
+    let mut seen = XmlCount::default();
+    for i in 0..archive.len() {
+        let part = archive.by_index(i).map_err(|e| anyhow!("could not read xlsx: {e}"))?;
+        let cells = part.name().is_ok_and(|n| n.contains("worksheets/"));
+        seen.read(part, cells, cap as u64, crate::limits::XLSX_MAX_CELLS, crate::limits::XLSX_MAX_NODES)?;
+    }
     Ok(())
+}
+
+/// Counts of the XML in an .xlsx, taken without parsing it: every element starts with a `<` that
+/// can stand nowhere else in well-formed XML, and every attribute has `=` before a quote. Text
+/// can only make the counts too high.
+#[derive(Default)]
+struct XmlCount {
+    bytes: u64,
+    cells: usize,
+    nodes: usize,
+}
+
+impl XmlCount {
+    fn read(&mut self, mut part: impl std::io::Read, sheet: bool, max_bytes: u64, max_cells: usize, max_nodes: usize) -> Result<()> {
+        #[derive(PartialEq)]
+        enum At {
+            Text,
+            /// Right after `<`.
+            Open,
+            /// In an element's name: whether what was read of it (after a prefix) is just `c`.
+            Name(bool, bool),
+        }
+        let (mut at, mut equals) = (At::Text, false);
+        let mut buf = vec![0u8; 64 << 10];
+        loop {
+            let n = part.read(&mut buf).map_err(|e| anyhow!("could not read xlsx: {e}"))?;
+            if n == 0 {
+                return Ok(());
+            }
+            self.bytes += n as u64;
+            for &b in &buf[..n] {
+                at = match at {
+                    _ if b == b'<' => At::Open,
+                    At::Open if matches!(b, b'/' | b'!' | b'?') => At::Text,
+                    At::Open => {
+                        self.nodes += 1;
+                        At::Name(b == b'c', false)
+                    }
+                    At::Name(..) if b == b':' => At::Name(false, true),
+                    At::Name(c, first) if !(b.is_ascii_whitespace() || b == b'>' || b == b'/') => At::Name(!c && first && b == b'c', false),
+                    At::Name(c, _) => {
+                        self.cells += usize::from(c && sheet);
+                        At::Text
+                    }
+                    At::Text => At::Text,
+                };
+                if b == b'=' {
+                    equals = true;
+                } else if equals && !b.is_ascii_whitespace() {
+                    self.nodes += usize::from(b == b'"' || b == b'\'');
+                    equals = false;
+                }
+            }
+            let what = if self.cells > max_cells {
+                format!("more than {max_cells} cells")
+            } else if self.nodes > max_nodes {
+                "more cells and formatting than a sheet import may hold".to_string()
+            } else if self.bytes > max_bytes {
+                format!("more than the {} MB a sheet import may hold", max_bytes >> 20)
+            } else {
+                continue;
+            };
+            bail!(crate::limits::TooLarge(format!("this .xlsx holds {what}; import large data as a table from CSV or Parquet")));
+        }
+    }
 }
 
 /// Refuse an .xlsx whose cells share so much text that writing each cell out would not fit: a
@@ -1408,7 +1851,8 @@ fn unsupported_function_warning(m: &UserModel<'static>) -> Option<String> {
     }
     (count > 0).then(|| {
         let list = if names.is_empty() { String::new() } else { format!(" (for example {})", names.join(", ")) };
-        format!("{count} cell{} show #NAME? because they use functions or names Alephgrid does not support yet{list}.", if count == 1 { "" } else { "s" })
+        let what = if count == 1 { "cell shows #NAME? because it uses" } else { "cells show #NAME? because they use" };
+        format!("{count} {what} functions or names Alephgrid does not support yet{list}.")
     })
 }
 
@@ -1453,11 +1897,14 @@ fn serial_to_date(n: f64) -> Result<String> {
 fn serial_to_timestamp(n: f64) -> Result<String> {
     let days = n.floor();
     let date = from_excel_date(days as i64).map_err(|e| anyhow!("invalid date serial {n}: {e}"))?;
-    let secs = ((n - days) * 86_400.0).round() as u32;
-    let time = date
-        .and_hms_opt((secs / 3600).min(23), (secs % 3600) / 60, secs % 60)
-        .ok_or_else(|| anyhow!("invalid time in serial {n}"))?;
-    Ok(time.to_string())
+    // The number is good to a millionth of a second. Arithmetic on times is not: what is that near
+    // to a whole second is one.
+    let micros = ((n - days) * 86_400e6).round() as i64;
+    let whole = (micros + 500_000).div_euclid(1_000_000) * 1_000_000;
+    let micros = if (micros - whole).abs() <= 3 { whole } else { micros }.min(86_400_000_000 - 1);
+    let (secs, part) = (micros / 1_000_000, micros % 1_000_000);
+    let part = if part == 0 { String::new() } else { format!(".{part:06}") };
+    Ok(format!("{date} {:02}:{:02}:{:02}{part}", secs / 3600, secs / 60 % 60, secs % 60))
 }
 
 /// Table column names from header cells: blanks become `column_N`, duplicates get a
@@ -1486,7 +1933,16 @@ fn column_names(header: &[String]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread measured a sheet, for tests that bound it.
+    pub(crate) static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The used size of a sheet. It walks every cell: never call it once per cell written.
 fn used_size(m: &UserModel<'static>, index: u32) -> (u32, u32) {
+    #[cfg(test)]
+    MEASURED.with(|n| n.set(n.get() + 1));
     match m.get_model().workbook.worksheet(index) {
         Ok(ws) if !ws.sheet_data.is_empty() => {
             let d = ws.dimension();
@@ -1499,14 +1955,20 @@ fn used_size(m: &UserModel<'static>, index: u32) -> (u32, u32) {
 /// Functions of other spreadsheets that Excel does not have. Named one by one: the catalog's
 /// `sources` say where a description came from, not who has the function.
 const NOT_IN_EXCEL: &[&str] = &[
-    "ADD", "AI", "ARRAYFORMULA", "ARRAY_CONSTRAIN", "AVERAGE.WEIGHTED", "COUNTUNIQUE", "COUNTUNIQUEIFS", "DETECTLANGUAGE", "DIVIDE",
-    "EPOCHTODATE", "EQ", "FLATTEN", "GOOGLEFINANCE", "GOOGLETRANSLATE", "GT", "GTE", "IMCOTH", "IMLOG", "IMPORTDATA", "IMPORTFEED",
-    "IMPORTHTML", "IMPORTRANGE", "IMPORTXML", "IMTANH", "ISBETWEEN", "ISDATE", "ISEMAIL", "ISURL", "JOIN", "LT", "LTE", "MARGINOFERROR",
-    "MINUS", "MULTIPLY", "NE", "POW", "QUERY", "REGEXMATCH", "SORTN", "SPARKLINE", "SPLIT", "TO_DATE", "TO_DOLLARS", "TO_PERCENT",
-    "TO_PURE_NUMBER", "TO_TEXT", "UMINUS", "UNARY_PERCENT", "UPLUS",
+    "ADD", "AI", "ARRAYFORMULA", "ARRAY_CONSTRAIN", "AVERAGE.WEIGHTED", "COUNTUNIQUE", "COUNTUNIQUEIFS", "DAYSINMONTH", "DAYSINYEAR",
+    "DIVIDE", "EASTERSUNDAY", "EPOCHTODATE", "EQ", "FLATTEN", "GOOGLEFINANCE", "GOOGLETRANSLATE", "GT", "GTE", "IMCOTH", "IMLOG", "IMPORTDATA", "IMPORTFEED",
+    "IMPORTHTML", "IMPORTRANGE", "IMPORTXML", "IMTANH", "ISBETWEEN", "ISDATE", "ISEMAIL", "ISLEAPYEAR", "ISURL", "JOIN", "LT", "LTE", "MARGINOFERROR",
+    "MINUS", "MONTHS", "MULTIPLY", "NE", "PERCENTIF", "POW", "QUERY", "REGEXMATCH", "ROT13", "SORTN", "SPARKLINE", "SPLIT", "TO_DATE", "TO_DOLLARS", "TO_PERCENT",
+    "TO_PURE_NUMBER", "TO_TEXT", "UMINUS", "UNARY_PERCENT", "UPLUS", "WEEKS", "WEEKSINYEAR", "YEARS",
 ];
 
 /// `A`, `Z`, `AA`, … for a 0-based column index.
+/// Whether text would be a number or a date if it were typed, which also gives the cell a format.
+fn reads_as_value(text: &str) -> bool {
+    text.bytes().any(|b| b.is_ascii_digit())
+        && ironcalc::base::locale::get_locale("en").is_ok_and(|en| ironcalc::base::formatter::format::number_typed(text, en).is_some())
+}
+
 /// Literal text as a cell input that keeps it text: a leading apostrophe would otherwise be
 /// read as the quote prefix and dropped (`'90s` would show as `90s`), so it gets one more.
 pub fn literal_text(text: &str) -> String {
@@ -1521,4 +1983,42 @@ pub fn column_name(index: u32) -> String {
 /// sheet engine may store `1.50` as `1.5`).
 fn same_text(a: &str, b: &str) -> bool {
     a == b || matches!((a.trim().parse::<f64>(), b.trim().parse::<f64>()), (Ok(x), Ok(y)) if x == y)
+}
+
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    fn count(xml: &str) -> (usize, usize) {
+        let mut c = XmlCount::default();
+        c.read(xml.as_bytes(), true, 1 << 20, 100, 1000).unwrap();
+        (c.cells, c.nodes)
+    }
+
+    #[test]
+    fn cells_and_nodes_are_counted_without_parsing() {
+        assert_eq!(count("<?xml version='1.0'?><row r=\"1\"><c r=\"A1\" t = 's'><v>1</v></c><c/><x:c></x:c></row>"), (3, 9));
+        assert_eq!(count("<cols><col/><xc/><cc/><c:x/></cols>"), (0, 5), "only elements named c are cells");
+        assert_eq!(count("<!-- \" --><c/><c/>"), (2, 2), "a quote in a comment hides nothing");
+        let many = "<c/>".repeat(101);
+        let mut c = XmlCount::default();
+        let e = c.read(many.as_bytes(), true, 1 << 20, 100, 1000).unwrap_err();
+        assert!(e.is::<crate::limits::TooLarge>() && e.to_string().contains("more than 100 cells"), "{e}");
+        assert!(XmlCount::default().read("<a/>".repeat(1001).as_bytes(), true, 1 << 20, 100, 1000).is_err());
+        assert!(XmlCount::default().read(&[b' '; 2048][..], true, 1024, 100, 1000).is_err(), "the size is measured, not taken from the archive");
+    }
+
+    #[test]
+    fn a_sheet_with_too_many_cells_is_refused_before_it_is_parsed() {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("xl/worksheets/sheet1.xml", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+        // Not even closed: a parser would say something else.
+        zip.write_all(b"<worksheet><sheetData><row>").unwrap();
+        zip.write_all("<c/>".repeat(crate::limits::XLSX_MAX_CELLS + 1).as_bytes()).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let e = check_xlsx_size(&bytes).unwrap_err();
+        assert!(e.is::<crate::limits::TooLarge>() && e.to_string().contains("more than 2000000 cells"), "{e}");
+    }
 }

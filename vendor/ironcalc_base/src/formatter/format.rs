@@ -1,6 +1,7 @@
 use chrono::Datelike;
 
 use crate::{
+    formula_rule::typed_time,
     locale::Locale,
     number_format::{parse_finite_number, to_precision},
 };
@@ -40,6 +41,33 @@ fn get_fract_part(value: f64, precision: i32, int_len: usize) -> Vec<char> {
     };
     let last_non_zero = usize::min(last_non_zero, max_len + 1);
     b[2..last_non_zero].to_vec()
+}
+
+/// Alephgrid patch: a number as it is shown with `places` digits after the point. A half goes
+/// away from zero, and it is the number as written with 15 digits that is rounded: 735416.5 is
+/// 735417, and 1.005 is 1.01 although its binary value is a little less.
+fn round_shown(value: f64, places: usize) -> f64 {
+    let written = format!("{:.14e}", value.abs());
+    let Some((digits, exponent)) = written.split_once('e') else {
+        return value;
+    };
+    let digits: String = digits.chars().filter(char::is_ascii_digit).collect();
+    let Ok(exponent) = exponent.parse::<i64>() else {
+        return value;
+    };
+    // How many of the digits are shown.
+    let kept = exponent + 1 + places as i64;
+    if kept >= digits.len() as i64 {
+        return to_precision(value, kept as usize);
+    }
+    if kept < 0 {
+        return 0.0;
+    }
+    let (kept, rest) = digits.split_at(kept as usize);
+    let up = u64::from(rest.as_bytes()[0] >= b'5');
+    let number = kept.parse::<u64>().unwrap_or(0) + up;
+    let rounded = format!("{number}e-{places}").parse::<f64>();
+    rounded.unwrap_or(value.abs()).copysign(value)
 }
 
 /// Return true if we need to add a separator in position digit_index
@@ -129,8 +157,15 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
             // We should have different codepaths for general formatting and errors
             let value_abs = value.abs();
             if (1.0e-8..1.0e+11).contains(&value_abs) {
-                let mut text = format!("{value:.9}");
-                text = text.trim_end_matches('0').trim_end_matches('.').to_string();
+                // Alephgrid patch: at most ten digits, and nine after the point. With nine after
+                // the point whatever stood before it, 62666510.43 as a sum of many numbers showed
+                // the digits a sum gets wrong: 62666510.429999687.
+                let before = (value_abs.trunc() as u64).to_string().len();
+                let decimals = 10_usize.saturating_sub(before).min(9);
+                let mut text = format!("{value:.decimals$}");
+                if text.contains('.') {
+                    text = text.trim_end_matches('0').trim_end_matches('.').to_string();
+                }
                 if locale.numbers.symbols.decimal != "." {
                     text = text.replace('.', &locale.numbers.symbols.decimal.to_string());
                 }
@@ -170,11 +205,37 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
         ParsePart::Date(p) => {
             let tokens = &p.tokens;
             let mut text = "".to_string();
-            let time_fract = value.fract();
-            let hours = (time_fract * 24.0).floor();
-            let minutes = ((time_fract * 24.0 - hours) * 60.0).floor();
-            let seconds = ((((time_fract * 24.0 - hours) * 60.0) - minutes) * 60.0).round();
-            let date = from_excel_date(value as i64).ok();
+            // Alephgrid patch: a time is a fraction of a day, which is seldom exact: 0:13 is
+            // 779.9999999 seconds. So it is first taken to the nearest millisecond, or second
+            // where seconds are shown, and only then cut into hours, minutes and seconds. What
+            // comes to 60 seconds is the next minute, and what comes to 24 hours the next day.
+            let shows_seconds = tokens.iter().any(|t| {
+                matches!(
+                    t,
+                    TextToken::Second
+                        | TextToken::SecondPadded
+                        | TextToken::ElapsedSecond
+                        | TextToken::ElapsedSecondPadded
+                )
+            });
+            let whole = |days: f64| {
+                if shows_seconds {
+                    ((days * 86_400_000.0).round() / 1000.0).round()
+                } else {
+                    (days * 86_400_000.0).round() / 1000.0
+                }
+            };
+            let elapsed = whole(value);
+            let mut day = value as i64;
+            let mut time = whole(value.fract());
+            if time >= 86_400.0 {
+                day += 1;
+                time = 0.0;
+            }
+            let hours = (time / 3600.0).floor();
+            let minutes = ((time - hours * 3600.0) / 60.0).floor();
+            let seconds = (time - hours * 3600.0 - minutes * 60.0).round();
+            let date = from_excel_date(day).ok();
             for token in tokens {
                 match token {
                     TextToken::Literal(c) => {
@@ -399,27 +460,27 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
                         text = format!("{text}{minute:02}");
                     }
                     TextToken::ElapsedHour => {
-                        let hour = (value * 24.0).floor() as i32;
+                        let hour = (elapsed / 3600.0).floor() as i32;
                         text = format!("{text}{hour}");
                     }
                     TextToken::ElapsedHourPadded => {
-                        let hour = (value * 24.0).floor() as i32;
+                        let hour = (elapsed / 3600.0).floor() as i32;
                         text = format!("{text}{hour:02}");
                     }
                     TextToken::ElapsedMinute => {
-                        let minute = (value * 24.0 * 60.0).floor() as i32;
+                        let minute = (elapsed / 60.0).floor() as i32;
                         text = format!("{text}{minute}");
                     }
                     TextToken::ElapsedMinutePadded => {
-                        let minute = (value * 24.0 * 60.0).floor() as i32;
+                        let minute = (elapsed / 60.0).floor() as i32;
                         text = format!("{text}{minute:02}");
                     }
                     TextToken::ElapsedSecond => {
-                        let second = (value * 24.0 * 60.0 * 60.0).floor() as i32;
+                        let second = elapsed as i32;
                         text = format!("{text}{second}");
                     }
                     TextToken::ElapsedSecondPadded => {
-                        let second = (value * 24.0 * 60.0 * 60.0).floor() as i32;
+                        let second = elapsed as i32;
                         text = format!("{text}{second:02}");
                     }
                 }
@@ -438,10 +499,14 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
             let tokens = &p.tokens;
             value = value * 100.0_f64.powi(p.percent) / (1000.0_f64.powi(p.comma));
             // p.precision is the number of significant digits _after_ the decimal point
-            value = to_precision(
-                value,
-                (p.precision as usize) + format!("{}", value.abs().floor()).len(),
-            );
+            value = if p.is_scientific {
+                to_precision(
+                    value,
+                    (p.precision as usize) + format!("{}", value.abs().floor()).len(),
+                )
+            } else {
+                round_shown(value, p.precision as usize)
+            };
             let mut value_abs = value.abs();
             let mut exponent_part: Vec<char> = vec![];
             // Alephgrid patch: the exponent is negative below 1, not below 10 (3.14 is 3.14E+00).
@@ -481,8 +546,9 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
             let group_sizes = locale.numbers.decimal_formats.standard.to_owned();
             let group_separator = symbols.group.to_owned();
             let decimal_separator = symbols.decimal.to_owned();
-            // There probably are better ways to check if a number at a given precision is negative :/
-            let is_negative = value < -(10.0_f64.powf(-(p.precision as f64)));
+            // Alephgrid patch: the value is rounded by now, so what shows as zero is zero, and -1 in
+            // the format 0 keeps its sign.
+            let is_negative = value < 0.0;
             let mut needs_period = false;
 
             for token in tokens {
@@ -750,6 +816,17 @@ fn parse_year(year_str: &str) -> Result<(i32, String), String> {
 // NOTE 2: In some engines "2/3" is implemented ad "2/March of the present year"
 // NOTE 3: I did not implement the "short date"
 pub(crate) fn parse_date(value: &str, locale: &Locale) -> Result<(i32, String), String> {
+    let day_first = locale.dates.date_formats.short.starts_with('d');
+    parse_date_in_order(value, locale, day_first)
+}
+
+/// [`parse_date`] with the order of day and month given. The year may always stand first, and a
+/// month written as a name is the month wherever it stands.
+fn parse_date_in_order(
+    value: &str,
+    locale: &Locale,
+    day_first: bool,
+) -> Result<(i32, String), String> {
     let separator = if value.contains('/') {
         '/'
     } else if value.contains('-') {
@@ -762,7 +839,11 @@ pub(crate) fn parse_date(value: &str, locale: &Locale) -> Result<(i32, String), 
 
     let parts: Vec<&str> = value.split(separator).collect();
     let mut is_iso_date = false;
-    let mut day_first = true;
+    let day_first = day_first
+        && !value
+            .split(separator)
+            .next()
+            .is_some_and(|p| p.starts_with(char::is_alphabetic));
     let (day_str, month_str, year_str) = if parts.len() == 3 {
         if parts[0].len() == 4 {
             // ISO date  yyyy-mm-dd
@@ -776,11 +857,9 @@ pub(crate) fn parse_date(value: &str, locale: &Locale) -> Result<(i32, String), 
             (parts[2], parts[1], parts[0])
         } else {
             //  localized date dd-mm-yyyy or mm-dd-yyyy
-            // TODO: A bit hacky, but works for now
-            if locale.dates.date_formats.short.starts_with('d') {
+            if day_first {
                 (parts[0], parts[1], parts[2])
             } else {
-                day_first = false;
                 (parts[1], parts[0], parts[2])
             }
         }
@@ -826,6 +905,112 @@ pub fn number_typed(text: &str, locale: &Locale) -> Option<f64> {
         currencies.push(own);
     }
     parse_formatted_number(text, &currencies, locale).ok().map(|(v, _)| v)
+}
+
+/// The number that text typed into a cell of a day-first date format makes, if it makes one:
+/// see [`is_day_first_date_format`].
+pub fn number_typed_day_first(text: &str, locale: &Locale) -> Option<f64> {
+    match day_first_date(text, locale) {
+        Some(date) => Some(date),
+        // Month first it would be a date, so here it is none.
+        None if parse_date(text, locale).is_ok() => None,
+        None => number_typed(text, locale),
+    }
+}
+
+/// The date `text` is when the day is read before the month.
+pub(crate) fn day_first_date(text: &str, locale: &Locale) -> Option<f64> {
+    parse_date_in_order(text, locale, true).ok().map(|(n, _)| f64::from(n))
+}
+
+/// Whether text has three parts, as a date has. Only such text depends on the order of day and month.
+pub(crate) fn three_parts(text: &str) -> bool {
+    ['/', '-', '.'].iter().any(|s| text.split(*s).count() == 3)
+}
+
+/// Whether a number format is a date with the day of the month before the month, such as
+/// `d/m/yy`, `dd.mm.yyyy hh:mm` or `[$-809]dddd, d mmmm yyyy`. The section for positive numbers
+/// decides. The name of a weekday is no day of the month, `mm` after an hour is minutes, and a
+/// format that begins with the year (`yyyy-dd-mm`) is none of these.
+pub fn is_day_first_date_format(format: &str) -> bool {
+    let mut parser = Parser::new(format);
+    parser.parse();
+    let Some(ParsePart::Date(date)) = parser.parts.first() else {
+        return false;
+    };
+    let at = |is: fn(&TextToken) -> bool| date.tokens.iter().position(is);
+    let day = at(|t| matches!(t, TextToken::Day | TextToken::DayPadded));
+    let month = at(|t| {
+        matches!(
+            t,
+            TextToken::Month
+                | TextToken::MonthPadded
+                | TextToken::MonthNameShort
+                | TextToken::MonthName
+                | TextToken::MonthLetter
+        )
+    });
+    let year = at(|t| matches!(t, TextToken::Year | TextToken::YearShort));
+    matches!((day, month), (Some(d), Some(m)) if d < m && year.is_none_or(|y| d < y))
+}
+
+/// Whether a number format shows a day, a month or a year, and not only a time.
+pub(crate) fn shows_a_day(format: &str) -> bool {
+    let mut parser = Parser::new(format);
+    parser.parse();
+    parser.parts.iter().any(|part| {
+        matches!(part, ParsePart::Date(date) if date.tokens.iter().any(|t| matches!(
+            t,
+            TextToken::Day
+                | TextToken::DayPadded
+                | TextToken::DayName
+                | TextToken::DayNameShort
+                | TextToken::Month
+                | TextToken::MonthPadded
+                | TextToken::MonthNameShort
+                | TextToken::MonthName
+                | TextToken::MonthLetter
+                | TextToken::YearShort
+                | TextToken::Year
+        )))
+    })
+}
+
+/// Whether `text`, typed into a cell of a date format, gives the number `n`: a date, or a date and a
+/// time of day.
+pub(crate) fn typed_text_gives(text: &str, n: f64, day_first: bool, locale: &Locale) -> bool {
+    let (date, time) = match text.split_once(' ') {
+        Some((date, time)) => (date, Some(time)),
+        None => (text, None),
+    };
+    let day = if day_first {
+        day_first_date(date, locale)
+    } else {
+        parse_date(date, locale).ok().map(|(n, _)| f64::from(n))
+    };
+    let of_day = match time {
+        None => Some(0.0),
+        // With points, a date before a time is read day first only
+        Some(_) if !day_first && !date.contains(['-', '/']) => None,
+        Some(t) if t.contains(':') && !t.contains('.') => typed_time(t),
+        Some(_) => None,
+    };
+    matches!((day, of_day), (Some(d), Some(t)) if (d + t - n).abs() < 1e-9)
+}
+
+/// A date as `yyyy-mm-dd`, with its time after it when it has one: read the same in every cell.
+pub(crate) fn iso_date_text(value: f64) -> Option<String> {
+    let seconds = (value * 86_400.0).round() as i64;
+    let day = from_excel_date(seconds.div_euclid(86_400)).ok()?.format("%Y-%m-%d");
+    let (h, m, s) = match seconds.rem_euclid(86_400) {
+        0 => return Some(day.to_string()),
+        t => (t / 3600, t / 60 % 60, t % 60),
+    };
+    Some(if s == 0 {
+        format!("{day} {h:02}:{m:02}")
+    } else {
+        format!("{day} {h:02}:{m:02}:{s:02}")
+    })
 }
 
 pub(crate) fn parse_formatted_number(

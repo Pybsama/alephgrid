@@ -1,8 +1,9 @@
 //! OpenDocument spreadsheets (.ods). A file is read into a workbook of the sheet engine and
 //! handed on as .xlsx, and written from the .xlsx export, so everything else that is known
 //! about sheets in files (Tables, limits, names) holds for both. Values, formulas, number
-//! formats, fonts, fills, alignment, widths, merged cells, links and notes are carried; what
-//! is not is said in the notes.
+//! formats, fonts, fills, borders, alignment, widths, merged cells, links, notes, frozen panes,
+//! groups and colour rules are carried (the last four with `odsrules.rs`); what is not is said
+//! in the notes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
@@ -10,17 +11,18 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use ironcalc::base::cell::CellValue;
+use ironcalc::base::formatter::dates::from_excel_date;
 use ironcalc::base::types::{Alignment, Color, HorizontalAlignment, Link, MergedCell, SheetState, Style, VerticalAlignment};
 use ironcalc::base::Model;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::notes::CellNote;
+use crate::odsrules::{self, FileRule, Says};
+use crate::xlsxparts::Extras;
+use crate::LineGroup;
 use crate::sheets::{MAX_COLUMNS, MAX_ROWS};
 use crate::xlsxparts::{esc, parse, Node};
 use crate::Reader;
-
-/// Said with every export.
-const LIMITS: &str = "An .ods file carries values, formulas, formats, widths, merged cells, links and notes. Rules, locks, groups, charts, sparklines, pictures, borders and frozen panes are left out.";
 
 pub(crate) fn is_ods(path: &Path) -> bool {
     path.to_string_lossy().to_ascii_lowercase().ends_with(".ods")
@@ -408,10 +410,14 @@ struct Sheet {
     /// Column, count, style, hidden.
     columns: Vec<(u32, u32, Option<String>, bool)>,
     rows: Vec<(u32, u32, Option<String>, bool)>,
+    /// Groups, with how many are around each.
+    row_groups: Vec<(LineGroup, usize)>,
+    column_groups: Vec<(LineGroup, usize)>,
+    rules: Vec<FileRule>,
 }
 
 /// Lengths of the format in pixels.
-fn pixels(s: &str) -> Option<f64> {
+pub(crate) fn pixels(s: &str) -> Option<f64> {
     let at = s.find(|c: char| c.is_ascii_alphabetic())?;
     let n: f64 = s[..at].parse().ok()?;
     let inch = match &s[at..] { "in" => 1.0, "cm" => 2.54, "mm" => 25.4, "pt" => 72.0, "pc" => 6.0, "px" => 96.0, _ => return None };
@@ -419,7 +425,7 @@ fn pixels(s: &str) -> Option<f64> {
 }
 
 /// Days since the start of the calendar of sheets, with the time as a part of a day.
-fn date_number(s: &str) -> Option<f64> {
+pub(crate) fn date_number(s: &str) -> Option<f64> {
     let (day, time) = s.split_once('T').map_or((s, None), |(d, t)| (d, Some(t)));
     let mut it = day.splitn(3, '-');
     let (y, m, d): (i64, i64, i64) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
@@ -437,6 +443,26 @@ fn date_number(s: &str) -> Option<f64> {
         }
     };
     Some(days as f64 + part)
+}
+
+/// The date a sheet's number stands for, as the format writes it; none when that would not be
+/// read back as the same number, and before March 1900, where calendars differ.
+fn date_text(n: f64) -> Option<String> {
+    let day = from_excel_date(n.floor() as i64).ok().filter(|_| n >= 61.0)?;
+    let time = (n - n.floor()) * 86_400.0;
+    // The fewest digits that say it: the number of 08:52:30 is a little less than that time.
+    [0, 6, 9].into_iter().find_map(|digits: usize| {
+        let units = (time * 10f64.powi(digits as i32)).round() as u64;
+        let (s, part) = (units / 10u64.pow(digits as u32), units % 10u64.pow(digits as u32));
+        let mut text = day.to_string();
+        if units > 0 {
+            text += &format!("T{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
+        }
+        if part > 0 {
+            text += format!(".{part:0digits$}").trim_end_matches('0');
+        }
+        (s < 86_400 && date_number(&text) == Some(n)).then_some(text)
+    })
 }
 
 /// `PT12H30M00S` as a part of a day.
@@ -470,6 +496,9 @@ fn read_sheets(xml: &[u8], notes: &mut Vec<String>) -> Result<Vec<Sheet>> {
     let (mut paragraphs, mut in_text, mut in_note) = (0usize, 0usize, false);
     let mut total = Total::default();
     let mut cut = false;
+    // Groups that are open: whether of rows, the first line, and whether it is folded.
+    let mut groups: Vec<(bool, u32, bool)> = Vec::new();
+    let mut rule_cells: Vec<crate::CellArea> = Vec::new();
     loop {
         let event = reader.read_event().map_err(|e| anyhow!("could not read ods: {e}"))?;
         let (e, empty) = match &event {
@@ -489,6 +518,28 @@ fn read_sheets(xml: &[u8], notes: &mut Vec<String>) -> Result<Vec<Sheet>> {
                     if !empty { tables += 1; }
                 }
                 _ if tables != 1 => {}
+                n @ ("table:table-row-group" | "table:table-column-group") if !empty => {
+                    let of_rows = n == "table:table-row-group";
+                    groups.push((of_rows, if of_rows { row } else { at_column }, attr(e, "table:display").as_deref() == Some("false")));
+                }
+                "calcext:conditional-format" => rule_cells = odsrules::areas_in(&attr(e, "calcext:target-range-address").unwrap_or_default()),
+                n @ ("calcext:condition" | "calcext:color-scale" | "calcext:data-bar" | "calcext:date-is" | "calcext:icon-set") => if let Some(s) = sheets.last_mut().filter(|s| s.rules.len() < 1_000) {
+                    let says = match n {
+                        "calcext:condition" => Says::When(attr(e, "calcext:value").unwrap_or_default(), attr(e, "calcext:apply-style-name").unwrap_or_default()),
+                        "calcext:data-bar" => Says::Bar(attr(e, "calcext:positive-color").unwrap_or_default(), vec![]),
+                        // The last two are read as scales without points, which are refused.
+                        _ => Says::Scale(vec![]),
+                    };
+                    s.rules.push(FileRule { areas: rule_cells.clone(), says });
+                },
+                "calcext:color-scale-entry" | "calcext:formatting-entry" => {
+                    let of = |name: &str| attr(e, name).unwrap_or_default();
+                    match sheets.last_mut().and_then(|s| s.rules.last_mut()).map(|r| &mut r.says) {
+                        Some(Says::Scale(points)) if points.len() < 4 => points.push((of("calcext:type"), of("calcext:value"), of("calcext:color"))),
+                        Some(Says::Bar(_, ends)) if ends.len() < 4 => ends.push((of("calcext:type"), of("calcext:value"))),
+                        _ => {}
+                    }
+                }
                 "table:table-column" => {
                     let n = count("table:number-columns-repeated").min(MAX_COLUMNS.saturating_sub(at_column));
                     // The default style of the column's cells comes with the column's own.
@@ -558,6 +609,10 @@ fn read_sheets(xml: &[u8], notes: &mut Vec<String>) -> Result<Vec<Sheet>> {
                     }
                     row = row.saturating_add(row_repeat);
                 }
+                "table:table-row-group" | "table:table-column-group" => if let (Some((of_rows, start, collapsed)), Some(s)) = (groups.pop(), sheets.last_mut()) {
+                    let (end, to, depth) = (if of_rows { row.min(MAX_ROWS) } else { at_column }, if of_rows { &mut s.row_groups } else { &mut s.column_groups }, groups.iter().filter(|g| g.0 == of_rows).count());
+                    if to.len() < 10_000 { to.push((LineGroup { start, count: end.saturating_sub(start), collapsed }, depth)); }
+                },
                 "office:annotation" => { in_note = false; paragraphs = 0; }
                 "text:p" => in_text = in_text.saturating_sub(1),
                 _ => {}
@@ -668,6 +723,11 @@ impl Formats<'_> {
                     _ => {}
                 }
             }
+            if let Some(c) = n.child("table-cell-properties") {
+                for (side, at) in [("border-left", &mut s.border.left), ("border-right", &mut s.border.right), ("border-top", &mut s.border.top), ("border-bottom", &mut s.border.bottom)] {
+                    if let Some(b) = c.attr(side).or_else(|| c.attr("border")) { *at = odsrules::border_in(b); }
+                }
+            }
             if let Some(p) = n.child("paragraph-properties") {
                 match p.attr("text-align") {
                     Some("start" | "left") => align.horizontal = HorizontalAlignment::Left,
@@ -715,6 +775,7 @@ pub(crate) fn as_xlsx(path: &Path) -> Result<AsXlsx> {
     }
     let content = part("content.xml").context("could not read ods: it has no content")?;
     let shared = part("styles.xml");
+    let frozen = part("settings.xml").map(|s| odsrules::frozen(&s)).unwrap_or_default();
     let mut notes = Vec::new();
     if part("Object 1/content.xml").is_some() || archive.file_names().any(|n| n.is_ok_and(|n| n.starts_with("Pictures/"))) {
         notes.push("Charts, pictures and drawings of an .ods file are not imported.".to_string());
@@ -740,7 +801,7 @@ pub(crate) fn as_xlsx(path: &Path) -> Result<AsXlsx> {
         bail!("the file has no sheets");
     }
     let e = |e: String| anyhow!("could not read ods: {e}");
-    let mut m = Model::new_empty("import", "en", "UTC", "en").map_err(e)?;
+    let mut m = Model::new_empty("import", "en", crate::clock::zone(), "en").map_err(e)?;
     let mut taken = HashSet::new();
     let names: Vec<String> = sheets.iter().map(|s| sheet_name(&s.name, &mut taken)).collect();
     let by_old: HashMap<String, String> = sheets.iter().map(|s| s.name.clone()).zip(names.iter().cloned()).collect();
@@ -750,7 +811,7 @@ pub(crate) fn as_xlsx(path: &Path) -> Result<AsXlsx> {
     }
     let mut index: HashMap<String, i32> = HashMap::new();
     let mut unread = 0usize;
-    let mut kept_notes: Vec<Vec<CellNote>> = Vec::new();
+    let mut extras: Vec<Extras> = Vec::new();
     for (i, s) in sheets.into_iter().enumerate() {
         let at = i as u32;
         let hidden = s.style.as_ref().and_then(|n| formats.styles.get(n)).and_then(|n| n.child("table-properties")).and_then(|p| p.attr("display")) == Some("false");
@@ -776,6 +837,20 @@ pub(crate) fn as_xlsx(path: &Path) -> Result<AsXlsx> {
                 if hide { m.set_row_hidden(at, r as i32 + 1, true).map_err(e)?; }
             }
         }
+        if let Some((_, rows, columns)) = frozen.iter().find(|(n, ..)| *n == s.name) {
+            m.set_frozen_rows(at, *rows).map_err(e)?;
+            m.set_frozen_columns(at, *columns).map_err(e)?;
+        }
+        let outline = crate::SheetOutline { rows: odsrules::kept_groups(s.row_groups), columns: odsrules::kept_groups(s.column_groups) };
+        // A folded group is one whose lines are hidden.
+        for g in outline.rows.iter().filter(|g| g.collapsed) {
+            for r in g.start..g.start + g.count { m.set_row_hidden(at, r as i32 + 1, true).map_err(e)?; }
+        }
+        for g in outline.columns.iter().filter(|g| g.collapsed) {
+            for c in g.start..g.start + g.count { m.set_column_hidden(at, c as i32 + 1, true).map_err(e)?; }
+        }
+        let (colors, odd) = odsrules::rules_in(s.rules, |name| formats.styles.get(name).copied().and_then(odsrules::fill_of));
+        if odd > 0 { notes.push(format!("{}: {} {} no equal here and {} left out.", names[i], crate::words::counted(odd as u64, "color rule"), crate::words::either(odd as u64, "has", "have"), crate::words::either(odd as u64, "was", "were"))); }
         let mut told = Vec::new();
         for c in s.cells {
             let (r, k) = (c.row as i32 + 1, c.column as i32 + 1);
@@ -829,7 +904,7 @@ pub(crate) fn as_xlsx(path: &Path) -> Result<AsXlsx> {
             }
         }
         if hidden && i > 0 { m.workbook.worksheet_mut(at).map_err(e)?.state = SheetState::Hidden; }
-        kept_notes.push(told);
+        extras.push(Extras { notes: told, outline, colors });
     }
     // A file is only written from worked-out formulas.
     m.evaluate();
@@ -839,7 +914,7 @@ pub(crate) fn as_xlsx(path: &Path) -> Result<AsXlsx> {
     let dir = tempfile::tempdir()?;
     let out = dir.path().join(format!("{}.xlsx", path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "import".into())));
     ironcalc::export::save_xlsx_to_writer(&m, std::io::BufWriter::new(std::fs::File::create(&out)?)).map_err(|e| anyhow!("could not read ods: {e}"))?;
-    crate::xlsxparts::add_notes(&out, &kept_notes)?;
+    crate::xlsxparts::add_extras(&out, &extras)?;
     Ok(AsXlsx { path: out, notes, _dir: dir })
 }
 
@@ -864,6 +939,9 @@ fn style_xml(s: &Style, m: &Model, data: &mut BTreeMap<String, String>) -> Strin
     };
     let mut cell = String::new();
     if let Some(c) = color(&s.fill.color, m) { cell += &format!(r#" fo:background-color="{c}""#); }
+    for (side, b) in [("left", &s.border.left), ("right", &s.border.right), ("top", &s.border.top), ("bottom", &s.border.bottom)] {
+        if let Some(b) = b { cell += &format!(r#" fo:border-{side}="{}""#, odsrules::border_out(b, &color(&b.color, m).unwrap_or_else(|| "#000000".into()))); }
+    }
     let mut paragraph = String::new();
     if let Some(a) = &s.alignment {
         if a.wrap_text { cell += r#" fo:wrap-option="wrap""#; }
@@ -904,15 +982,19 @@ fn paragraphs(t: &str, link: Option<&str>) -> String {
     }).collect()
 }
 
-const SPACES: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2" office:version="1.3""#;
+const SPACES: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2" xmlns:calcext="urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0" office:version="1.3""#;
 
-/// Write the sheets of a model as an .ods file; `told` holds the notes of each sheet by name.
-fn write(m: &Model, told: &HashMap<String, Vec<CellNote>>, path: &Path) -> Result<Vec<String>> {
+/// Write the sheets of a model as an .ods file; `told` holds by name what each sheet
+/// has beside its cells.
+fn write(m: &Model, told: &HashMap<String, Extras>, path: &Path) -> Result<Vec<String>> {
     let e = |e: String| anyhow!("could not write ods: {e}");
-    let mut notes = vec![LIMITS.to_string()];
+    let mut notes = Vec::new();
     let (mut data, mut cells, mut widths, mut heights) = (BTreeMap::new(), BTreeMap::<String, usize>::new(), BTreeMap::<u32, ()>::new(), BTreeMap::<u32, ()>::new());
     let mut by_index: HashMap<i32, String> = HashMap::new();
+    let mut dated: HashMap<i32, bool> = HashMap::new();
     let mut body = String::new();
+    let (mut frozen, mut rule_styles) = (Vec::new(), Vec::new());
+    let nothing = Extras::default();
     for (at, ws) in m.workbook.worksheets.iter().enumerate() {
         let sheet = at as u32;
         if ws.name == crate::xlsx::RECORD_SHEET || ws.state == SheetState::VeryHidden {
@@ -920,22 +1002,37 @@ fn write(m: &Model, told: &HashMap<String, Vec<CellNote>>, path: &Path) -> Resul
         }
         let mut rows: BTreeMap<i32, BTreeMap<i32, i32>> = BTreeMap::new();
         for (r, c, cell) in ws.sheet_data.cells() { rows.entry(r).or_default().insert(c, cell.get_style()); }
-        let told = told.get(&ws.name).map(Vec::as_slice).unwrap_or_default();
+        let extras = told.get(&ws.name).unwrap_or(&nothing);
+        let told = extras.notes.as_slice();
+        frozen.push((ws.name.clone(), ws.frozen_rows, ws.frozen_columns));
+        let (row_fences, column_fences) = (odsrules::fences(&extras.outline.rows), odsrules::fences(&extras.outline.columns));
         for n in told { rows.entry(n.row as i32 + 1).or_default().entry(n.column as i32 + 1).or_insert(0); }
         for (r, c) in ws.links.keys() { rows.entry(*r).or_default().entry(*c).or_insert(0); }
         for g in &ws.merged_cells { rows.entry(g.row).or_default().entry(g.column).or_insert(0); }
         for r in &ws.rows { if r.custom_height || r.hidden { rows.entry(r.r).or_default(); } }
         let last = rows.values().filter_map(|r| r.keys().next_back()).max().copied().unwrap_or(1)
-            .max(ws.cols.iter().filter(|c| c.max - c.min < 1_000).map(|c| c.max).max().unwrap_or(1)).min(MAX_COLUMNS as i32);
+            .max(ws.cols.iter().filter(|c| c.max - c.min < 1_000).map(|c| c.max).max().unwrap_or(1)).max(column_fences.keys().next_back().map_or(1, |c| *c as i32)).min(MAX_COLUMNS as i32);
         body += &format!(r#"<table:table table:name="{}" table:style-name="{}">"#, esc(&ws.name), if ws.state == SheetState::Visible { "ta1" } else { "ta2" });
         for c in 1..=last {
+            if let Some(f) = column_fences.get(&(c as u32 - 1)) { body += &odsrules::fence_xml(f, "column"); }
             let w = ws.get_actual_column_width(c).map_err(e)?.round() as u32;
             widths.insert(w, ());
             body += &format!(r#"<table:table-column table:style-name="co{w}"{}/>"#, if ws.is_column_hidden(c).map_err(e)? { r#" table:visibility="collapse""# } else { "" });
         }
+        if let Some(f) = column_fences.get(&(last as u32)) { body += &odsrules::fence_xml(f, "column"); }
         let mut next = 1;
+        // Empty rows up to `to`, with the groups that begin and end among them and at `to`.
+        let empty = |body: &mut String, mut next: i32, to: i32| {
+            for (at, f) in row_fences.range(next as u32 - 1..to as u32) {
+                let at = *at as i32 + 1;
+                if at > next { *body += &format!(r#"<table:table-row table:number-rows-repeated="{}"><table:table-cell/></table:table-row>"#, at - next); }
+                *body += &odsrules::fence_xml(f, "row");
+                next = at;
+            }
+            if to > next { *body += &format!(r#"<table:table-row table:number-rows-repeated="{}"><table:table-cell/></table:table-row>"#, to - next); }
+        };
         for (r, row) in &rows {
-            if *r > next { body += &format!(r#"<table:table-row table:number-rows-repeated="{}"><table:table-cell/></table:table-row>"#, r - next); }
+            empty(&mut body, next, *r);
             next = r + 1;
             let kept = ws.rows.iter().find(|x| x.r == *r);
             let style = kept.filter(|k| k.custom_height).and_then(|_| ws.row_height(*r).ok()).map(|h| { let h = h.round() as u32; heights.insert(h, ()); format!(r#" table:style-name="ro{h}""#) }).unwrap_or_default();
@@ -960,8 +1057,11 @@ fn write(m: &Model, told: &HashMap<String, Vec<CellNote>>, path: &Path) -> Resul
                 let mut text = shown.clone();
                 if !covered {
                     match m.get_cell_value_by_index(sheet, *r, *c).map_err(e)? {
-                        // A number is said as one, also a date: its format says how it looks.
-                        CellValue::Number(n) if n.is_finite() => attrs += &format!(r#" office:value-type="float" office:value="{n}""#),
+                        // A number with a format of dates is a date, when the text of one says it exactly.
+                        CellValue::Number(n) if n.is_finite() => match dated.entry(*style).or_insert_with(|| m.get_style_for_cell(sheet, *r, *c).is_ok_and(|s| data_style(&s.num_fmt, "").is_some_and(|d| d.starts_with("<number:date-style")))).then(|| date_text(n)).flatten() {
+                            Some(d) => attrs += &format!(r#" office:value-type="date" office:date-value="{d}""#),
+                            None => attrs += &format!(r#" office:value-type="float" office:value="{n}""#),
+                        },
                         CellValue::Boolean(b) => attrs += &format!(r#" office:value-type="boolean" office:boolean-value="{b}""#),
                         CellValue::String(s) => { attrs += r#" office:value-type="string""#; text = s; }
                         _ => {}
@@ -979,7 +1079,9 @@ fn write(m: &Model, told: &HashMap<String, Vec<CellNote>>, path: &Path) -> Resul
             if row.is_empty() { body += "<table:table-cell/>"; }
             body += "</table:table-row>";
         }
-        if rows.is_empty() { body += "<table:table-row><table:table-cell/></table:table-row>"; }
+        if rows.is_empty() && row_fences.is_empty() { body += "<table:table-row><table:table-cell/></table:table-row>"; }
+        if let Some(end) = row_fences.keys().next_back().map(|r| *r as i32 + 1).filter(|end| *end >= next) { empty(&mut body, next, end); }
+        body += &odsrules::rules_out(&ws.name, &extras.colors, &mut rule_styles);
         body += "</table:table>";
     }
     let length = |px: &u32| format!("{:.4}in", *px as f64 / 96.0);
@@ -1001,8 +1103,9 @@ fn write(m: &Model, told: &HashMap<String, Vec<CellNote>>, path: &Path) -> Resul
     for (name, how, text) in [
         ("mimetype", zip::CompressionMethod::Stored, kind.to_string()),
         ("content.xml", zip::CompressionMethod::Deflated, format!("{head}<office:document-content {SPACES}><office:automatic-styles>{styles}</office:automatic-styles><office:body><office:spreadsheet>{body}</office:spreadsheet></office:body></office:document-content>")),
-        ("styles.xml", zip::CompressionMethod::Deflated, format!(r#"{head}<office:document-styles {SPACES}><office:styles><style:style style:name="Default" style:family="table-cell"/></office:styles></office:document-styles>"#)),
-        ("META-INF/manifest.xml", zip::CompressionMethod::Deflated, format!(r#"{head}<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3"><manifest:file-entry manifest:full-path="/" manifest:version="1.3" manifest:media-type="{kind}"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/><manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/></manifest:manifest>"#)),
+        ("styles.xml", zip::CompressionMethod::Deflated, format!(r#"{head}<office:document-styles {SPACES}><office:styles><style:style style:name="Default" style:family="table-cell"/>{}</office:styles></office:document-styles>"#, odsrules::styles_out(&rule_styles))),
+        ("settings.xml", zip::CompressionMethod::Deflated, format!("{head}{}", odsrules::settings_xml(&frozen))),
+        ("META-INF/manifest.xml", zip::CompressionMethod::Deflated, format!(r#"{head}<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3"><manifest:file-entry manifest:full-path="/" manifest:version="1.3" manifest:media-type="{kind}"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/><manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/><manifest:file-entry manifest:full-path="settings.xml" manifest:media-type="text/xml"/></manifest:manifest>"#)),
     ] {
         out.start_file(name, options(how)).map_err(|e| anyhow!("{e}"))?;
         out.write_all(text.as_bytes())?;
@@ -1015,16 +1118,33 @@ impl Reader {
     /// Export the sheets, and with `tables` every Table as a sheet, as an .ods file. Returns the
     /// notes: what was cut, left out or written as values.
     pub fn export_ods(&self, path: &Path, functions: &[String], tables: bool) -> Result<Vec<String>> {
+        Ok(self.export_ods_report(path, functions, tables)?.notes)
+    }
+
+    /// [`Reader::export_ods`], saying also how much of each table the file holds.
+    pub fn export_ods_report(&self, path: &Path, functions: &[String], tables: bool) -> Result<crate::xlsx::SheetsExport> {
         let dir = tempfile::tempdir()?;
         let xlsx = dir.path().join("sheets.xlsx");
-        let mut notes = self.export_xlsx_cells(&xlsx, functions, tables)?;
-        let m = ironcalc::import::load_from_xlsx_bytes(&std::fs::read(&xlsx)?, "export", "en", "UTC").map_err(|e| anyhow!("could not read the exported sheets back: {e}"))?;
+        let (mut notes, records) = self.export_xlsx_cells(&xlsx, functions, tables)?;
+        let m = ironcalc::import::load_from_xlsx_bytes(&std::fs::read(&xlsx)?, "export", "en", crate::clock::zone()).map_err(|e| anyhow!("could not read the exported sheets back: {e}"))?;
         let mut m = Model::from_workbook(m, "en").map_err(|e| anyhow!(e))?;
         m.evaluate();
         let sheets = self.sheets().list();
-        let told = sheets.into_iter().map(|s| Ok((s.name, self.cell_notes(s.index)?))).collect::<Result<HashMap<_, _>>>()?;
+        let told = sheets.into_iter().map(|s| {
+            let rules: crate::SheetRules = self.thing(s.index)?;
+            Ok((s.name, Extras { notes: self.cell_notes(s.index)?, outline: self.sheet_outline(s.index)?, colors: rules.colors }))
+        }).collect::<Result<HashMap<_, _>>>()?;
+        // An .ods file has no record of its tables: they come back as sheets.
+        for n in &mut notes {
+            if let Some(kept) = n.strip_suffix(crate::xlsx::FORMULA_BACK) {
+                *n = kept.to_string();
+            }
+        }
         notes.extend(write(&m, &told, path)?);
-        Ok(notes)
+        let mut lost = Vec::new();
+        self.left_out_of_ods(&mut lost)?;
+        notes.extend(lost.into_iter().map(|l| format!("not in the file: {l}")));
+        Ok(crate::xlsx::SheetsExport { notes, tables: records.into_iter().map(Into::into).collect() })
     }
 }
 
@@ -1072,6 +1192,14 @@ mod tests {
     fn dates_and_lengths_are_numbers() {
         assert_eq!(date_number("1900-03-01"), Some(61.0));
         assert_eq!(date_number("2026-12-23T12:00:00"), Some(46_379.5));
+        for text in ["2026-12-23", "1900-03-01", "2026-12-23T12:00:00", "2026-12-23T10:11:12.123456", "9999-12-31T23:59:59"] {
+            assert_eq!(date_number(text).and_then(date_text).as_deref().and_then(date_number), date_number(text), "{text}");
+        }
+        for text in ["2025-01-01T08:52:30", "2025-01-01T09:29:30", "2026-12-23T10:11:12.123456"] {
+            assert_eq!(date_number(text).and_then(date_text).as_deref(), Some(text));
+        }
+        assert_eq!(date_text(46_379.5).as_deref(), Some("2026-12-23T12:00:00"));
+        assert_eq!((date_text(60.0), date_text(0.5), date_text(-3.0)), (None, None, None));
         assert_eq!(duration_number("PT36H30M00S"), Some(36.5 / 24.0));
         assert_eq!(pixels("2.54cm"), Some(96.0));
         assert_eq!(pixels("wide"), None);

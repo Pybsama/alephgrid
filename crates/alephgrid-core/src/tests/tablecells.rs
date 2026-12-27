@@ -358,3 +358,24 @@ fn sheet_cells_accept_mixed_references_to_their_own_sheet() {
     assert_eq!(shown(&t.wb, r, 0, 1).1.as_deref(), Some("=SUMIFS(orders[amount], orders[region], A$1)"));
     assert_eq!(shown(&t.wb, r, 1, 1).1.as_deref(), Some("=SUMIFS(orders[amount], orders[region], $A2)"));
 }
+
+#[test]
+fn a_refused_formula_says_what_is_missing_in_words() {
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("Plain")).unwrap();
+    let reader = t.wb.reader().unwrap();
+    for (formula, sign, at) in [("=SUM(B12:B23*/2", "/", 13), ("=1+)", ")", 3), ("=2* <=3", "<=", 3), ("=(+*2)", "*", 3)] {
+        let p = reader.check_sheet_formula(0, 0, 0, formula).unwrap().unwrap();
+        assert_eq!((p.message, p.position), (format!("A value is missing before \"{sign}\""), at), "{formula}");
+    }
+}
+
+/// The note of an error names no sheet that only the program has, and leads to none.
+#[test]
+fn an_error_from_a_table_names_no_internal_sheet() {
+    let (mut t, r) = report();
+    t.wb.set_sheet_cells(r, &[sheet_input(0, 0, "=SUM(orders[id]*customers[id])")]).unwrap();
+    let e = t.wb.sheets().cell_detail(r, 0, 0).unwrap().error.unwrap();
+    assert_eq!((e.code.as_str(), e.origin.as_str()), ("#N/A", ""), "{e:?}");
+    assert!(!e.message.contains("_rf_"), "{e:?}");
+}

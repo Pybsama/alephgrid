@@ -185,9 +185,9 @@ as the work is verified. Nothing here is checked off until its tests have run an
 ### 3.03 Host-wide resource budgets
 - **Behavior:** a host budget (memory, threads, temporary disk) is shared by every open workbook. Opening a
   workbook reserves a share; DuckDB settings of every open workbook are rebalanced so their sum stays
-  within the budget. Staged uploads reserve temporary disk. When no share is left, idle workbooks are
-  evicted, otherwise the open fails with `capacity` (HTTP 503).
-- **Invariants:** at every observable point, Σ memory_limit ≤ memory budget, Σ threads ≤ thread budget,
+  within the budget. Staged uploads reserve temporary disk. When no share is left, workbooks nobody uses, then
+  ones that rest (`--make-room-after`), are closed, otherwise the open fails with `capacity` (HTTP 503).
+- **Invariants:** at every observable point, Σ memory_limit ≤ memory budget, Σ threads ≤ the larger of the thread budget and the number of open workbooks,
   Σ (temp limits + staged upload bytes) ≤ temp budget.
 - **Scenarios:** 1, 2, N workbooks; budget for exactly N; N+1 with and without an idle workbook; uploads
   exceeding the temp budget; concurrent opens.
@@ -557,7 +557,7 @@ Supported semantics and initial limits are documented in [ANALYSIS.md](ANALYSIS.
 | Checklist | Behavior and evidence |
 |---|---|
 | 6.01–6.04, 6.T01 | `E/analysis.rs::summary_pivot_profile_and_join_have_independent_oracles` checks hand-computed aggregates, pivot categories, NULLs, duplicates and joins. `empty_sources_skew_and_quoted_identifiers` covers empty inputs, skew, quoting and million-row join cardinality with bounded output. `saved_analysis_refreshes_and_snapshot_is_bounded` checks refresh and rejects oversized snapshots. |
-| 6.05 | `replace_preview_apply_undo_restart_and_conflicts` verifies preview, exact replacement, undo, reopening and stale revisions. `replacement_limits_and_undo_failure_are_atomic` tests row/byte expansion limits and injected undo commit failure. `validation_and_faults_leave_state_unchanged` checks invalid plans and history/commit rollback. |
+| 6.05 | `replace_preview_apply_undo_restart_and_conflicts` verifies preview, exact replacement, undo, reopening and stale revisions. `replacement_limits_and_undo_failure_are_atomic` tests record/byte limits and injected undo commit failure. `a_replacement_covers_columns_and_a_selection` checks several columns, the rows of a view, and the reasons for skipped columns. `validation_and_faults_leave_state_unchanged` checks invalid plans and history/commit rollback. |
 | 6.06, 6.T02 | `presentation_persists_and_bounds_are_enforced` verifies persistence and limits. Browser `W/analysis.spec.ts` checks exact decimal/large-integer display, locale and timezone semantics, hidden/frozen columns after reopening, horizontal hit testing and conditional formatting. `schema_drift_is_explicit_and_presentation_keeps_a_visible_column` covers removed fields and saved ID reuse prevention. |
 | 6.07 | Browser journey imports two CSVs, joins, materializes, summarizes, charts, saves and reopens without SQL; editing a source and refreshing changes the result. Missing saved-plan columns remain explicit errors even after another control is edited. Axe checks the analysis dialog; existing keyboard/accessibility journeys cover the grid. |
 | Transport and recovery | `S/analysis.rs::no_code_analysis_and_replacement_work_without_arbitrary_sql` verifies typed operations with arbitrary SQL disabled, mutation retry protection, observer events, saved-plan restart and durable undo. `S/api.rs` covers every new operation/result contract. |
@@ -600,7 +600,7 @@ The scope is [FORMULA_CATALOG.md](FORMULA_CATALOG.md), not full spreadsheet cert
 
 | Area | Evidence |
 |---|---|
-| Initial F.01 manifest | `E/catalog.rs::catalog_registry_and_metadata_match_the_pinned_engine`: 602 unique names, pinned dependency/version, exact registry status (registered, not available, not registered), table-status boundary and metadata requirements. |
+| Initial F.01 manifest | `E/catalog.rs::catalog_registry_and_metadata_match_the_pinned_engine`: 612 unique names, pinned dependency/version, exact registry status (registered, not available, not registered), table-status boundary and metadata requirements. |
 | F.02 baseline | `catalog_examples_match_independent_expectations`: 44 hand-calculated P0 examples evaluated through real Alephgrid sheets and checked again after reopening. |
 | Lookup boundary cases | `lookup_modes_errors_and_source_changes_have_golden_results`: duplicate reverse selection, missing/default, approximate next-larger, wildcards, index/range errors, recalculation and undo/reopen. |
 | Initial F.03 completion | `W/catalog.spec.ts`: built-in Tab insertion and actual range-based lookup, ordinary/quoted text suppression, persistence and no sheet completion in table context. Existing `functions.spec.ts` covers custom function completion and publishing/version changes. |
@@ -642,7 +642,7 @@ full browser suite **55/55 passed** on macOS arm64/Chrome. No retries or increas
   verified/gap statuses and file-backed reopening. Known gaps are excluded from
   passing assertions and remain documented with their desired results.
 - `web/e2e/catalog.spec.ts`: inspect verified lookup cases and the inline-array
-  XLOOKUP gap through Formula help; retain search, pagination and accessibility checks.
+  XLOOKUP gap through Function help; retain search, pagination and accessibility checks.
 - `web/e2e/sheets.spec.ts`: wait for accessible selection coordinates before reading
   the cell value, with bounded retries when opening a view resets selection.
 - This increment is case-level evidence, not full function/mode certification.
@@ -661,8 +661,8 @@ independent engine (differential tests), never from the code under test.
 
 | Requirement | Evidence |
 |---|---|
-| **F.T01** golden values per function and mode | `tests::catalog::certification_cases_match_independent_expectations` (351 cases: 44 P0 and 32 P1 functions, 347 verified, 4 known gaps that fail if they change), `catalog_examples_match_independent_expectations` (76) |
-| every function the engine knows | `tests::scoreboard` (2,432 cases for 546 functions, and the 28 names that always refuse; the result is [FORMULA_SCOREBOARD.md](FORMULA_SCOREBOARD.md)). It reports a wrong result and does not fail. `scoreboard_added_functions_in_formulas` checks our own functions as typed and through an XLSX file; `scoreboard_names_are_in_the_formula_help` checks the help |
+| **F.T01** golden values per function and mode | `tests::catalog::certification_cases_match_independent_expectations` (379 cases: 44 P0 and 46 P1 functions, 375 verified, 4 known gaps that fail if they change), `catalog_examples_match_independent_expectations` (76) |
+| every function the engine knows | `tests::scoreboard` (2,510 cases for 561 functions, and the 26 names that always refuse; the result is [FORMULA_SCOREBOARD.md](FORMULA_SCOREBOARD.md)). It reports a wrong result and does not fail. `scoreboard_added_functions_in_formulas` checks our own functions as typed and through an XLSX file; `scoreboard_names_are_in_the_formula_help` checks the help |
 | missing and duplicate keys, first/last matches | catalog XLOOKUP/VLOOKUP/MATCH cases; `table_lookups_agree_with_the_sheet_engine`, `tests::table_formulas` duplicates |
 | wildcard escapes | catalog `a~*b` cases, `approximate_and_wildcard_lookups_agree_with_the_sheet_engine` (`~*`), COUNTIFS `a~*b` |
 | mixed types, blanks, errors | coercion matrix (156 cases over typed F1:G8), `sheet_cells_agree_with_the_sheet_engine` (7 kinds of cell value) |

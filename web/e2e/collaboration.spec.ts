@@ -69,11 +69,11 @@ test("a stale edit of the same cell is refused and can be overwritten; other cel
   // B starts editing "a"; A saves another value there first.
   await goTo(b, 1, 1);
   await b.keyboard.press("Enter");
-  await expect(b.getByRole("textbox", { name: "Edit cell" })).toHaveValue("a");
+  await expect(b.getByRole("combobox", { name: "Edit cell" })).toHaveValue("a");
   await typeInto(a, 1, 1, "from A");
   await expect.poll(() => stored(wb, 1)).toBe("from A");
-  // B finishes (the editor's text is selected, so typing replaces it): refused, and B now
-  // sees A's value.
+  // B types another text over it and finishes: refused, and B now sees A's value.
+  await b.keyboard.press("ControlOrMeta+a");
   await b.keyboard.type("from B");
   await b.keyboard.press("Enter");
   const toast = b.locator(".toast-error").filter({ hasText: "someone else changed" });
@@ -183,7 +183,7 @@ test("table undo takes back your change; history refuses an undo whose cells cha
   await expect.poll(() => valueAt(page, 2, 1)).toBe("theirs");
 
   await page.getByRole("button", { name: "Tools", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Change history…" }).click();
+  await page.getByRole("menuitem", { name: "Change history" }).click();
   const dialog = page.getByRole("dialog", { name: "Change history" });
   const rows = dialog.getByRole("row");
   // Newest first: the other session's change, then this page's edit of the same cell.

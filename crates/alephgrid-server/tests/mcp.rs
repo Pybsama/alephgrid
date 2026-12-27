@@ -451,6 +451,80 @@ async fn stdio_bridge_forwards_to_the_server() {
     server.stop().await;
 }
 
+/// One `alephgrid mcp --serve` session: the messages go in, the answers come out by id.
+async fn serve_session(dir: &std::path::Path, calls: &[(&str, Value)]) -> (Vec<Value>, String, bool) {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_alephgrid"))
+        .args(["mcp", "--serve"])
+        .arg(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (i, (tool, args)) in calls.iter().enumerate() {
+        let m = json!({ "jsonrpc": "2.0", "id": i, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+        // A program that refused to start reads nothing.
+        let _ = stdin.write_all(format!("{m}\n").as_bytes()).await;
+    }
+    drop(stdin);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(120), child.wait_with_output()).await.expect("the session ends with its input").unwrap();
+    let answers = String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["result"].clone()).collect();
+    (answers, String::from_utf8_lossy(&out.stderr).into_owned(), out.status.success())
+}
+
+/// `alephgrid mcp --serve`: a later session on the same folder sees and takes back what an earlier
+/// one left waiting, but not through a connection that a person revoked; with the app open on
+/// the folder, the message says what to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_sessions_share_what_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let base = format!("http://{}", server.addr);
+    server.state.auth.local.as_ref().unwrap().record_address(&base).unwrap();
+    let wb = server.create_workbook("Sales").await;
+    assert_eq!(server.upload(&wb, "orders.csv", b"id,n\n1,10\n2,20\n3,30\n".to_vec()).await.0, 200);
+    let (answers, told, worked) = serve_session(dir.path(), &[("list_workbooks", json!({}))]).await;
+    assert!(!worked && answers.is_empty(), "{answers:?}");
+    for part in ["is already open on", "Close Alephgrid", "Agent connections", &format!("alephgrid mcp --url {base} --token agc_")] {
+        assert!(told.contains(part), "missing {part:?}: {told}");
+    }
+    server.stop().await;
+
+    let delete = json!({ "workbook": wb, "table": "orders", "rows": "2:3", "label": "Remove two", "operation_id": "first" });
+    let (first, told, worked) = serve_session(dir.path(), &[("delete_rows", delete)]).await;
+    assert!(worked, "{told}");
+    assert_eq!(first[0]["structuredContent"]["status"], "waiting", "{first:?}");
+    let id = first[0]["structuredContent"]["changeset"].as_str().unwrap().to_string();
+
+    let (second, told, _) = serve_session(
+        dir.path(),
+        &[
+            ("list_changesets", json!({ "workbook": wb })),
+            ("changeset_status", json!({ "workbook": wb, "changeset": id })),
+            ("changeset_status", json!({ "workbook": wb, "changeset": "nothing" })),
+        ],
+    )
+    .await;
+    assert!(second[0]["isError"] == false && second[0]["structuredContent"].to_string().contains(&id), "{second:?} {told}");
+    assert_eq!(second[1]["structuredContent"]["state"], "pending", "{second:?}");
+    let hint = second[2]["structuredContent"]["hint"].as_str().unwrap();
+    assert!(hint.contains("list_changesets") && !hint.contains("propose_"), "{hint}");
+
+    // A person ends the connection: the next session is another agent, which sees none of it.
+    let server = TestServer::start(dir.path()).await;
+    let agents = server.state.auth.store.agents().unwrap();
+    assert_eq!(agents.len(), 1, "one connection for both sessions: {agents:?}");
+    assert!(agents[0].revoked_at.is_none() && agents[0].expires_at <= alephgrid_server::auth::now_ms(), "it ended with the session: {agents:?}");
+    server.state.auth.store.revoke_agent(&agents[0].id).unwrap();
+    server.stop().await;
+    let (third, told, _) = serve_session(dir.path(), &[("list_changesets", json!({ "workbook": wb })), ("changeset_status", json!({ "workbook": wb, "changeset": id }))]).await;
+    assert!(third[0]["isError"] == false && !third[0]["structuredContent"].to_string().contains(&id), "{third:?} {told}");
+    assert_eq!(third[1]["isError"], true, "{third:?}");
+}
+
 
 /// M.09 gate (local scope): an agent discovers a workbook, analyzes it, and leaves an
 /// inspectable saved query, which a person approves; nothing is written before approval,
@@ -818,6 +892,86 @@ async fn evidence_figures_and_exposure_govern_agent_changes() {
     // Nothing the views computed was written.
     let (_, figs) = server.get(&format!("/api/workbooks/{a}/figures")).await;
     assert_eq!(figs["figures"][0]["value"], json!(311250.0 + 20.0 + 5.0 - 2000.0), "{figs}");
+    server.stop().await;
+}
+
+/// Exposure budgets cannot be got round by what a change is made of or by when it is approved:
+/// a change counts in the window it is applied in, a move between keys counts for both, one with
+/// too many keys or a value that is not a number is past the budget, and a partial revert gives
+/// back only what it took back.
+#[tokio::test(flavor = "multi_thread")]
+async fn exposure_budgets_hold_whatever_the_change_is_made_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (a, _b, mut mcp) = setup(&server).await;
+    let mut ws = server.ws(&a).await;
+    ws.ok("create_table_from_query", json!({ "name": "stock", "sql": "SELECT * FROM (VALUES (1, 'A', 100.0::DOUBLE), (2, 'B', 100.0::DOUBLE)) v(id, place, qty)" })).await;
+    ws.ok("create_table_from_query", json!({ "name": "many", "sql": "SELECT i AS id, 'k' || i AS k, 1.0::DOUBLE AS price FROM range(1100) r(i)" })).await;
+    let (_, agents) = server.get("/api/agents").await;
+    let cid = agents.as_array().unwrap().iter().find(|c| c["name"] == "Test agent").unwrap()["id"].as_str().unwrap().to_string();
+    let budget = |id: &str, table: &str, key: Option<&str>, expr: &str, limit: u32, days: u32| json!({ "id": id, "name": id, "workbook": a, "kind": if key.is_some() { "per_key" } else { "total" },
+        "table": table, "key": key, "expr": expr, "direction": "increase", "limit": limit, "window_days": days, "action": "refuse" });
+    let (status, set) = server.send(reqwest::Method::PUT, &format!("/api/agents/{cid}/exposure"), Some(json!({ "budgets": [
+        budget("total", "orders", None, "sum(coalesce(new.amount, 0) - coalesce(old.amount, 0))", 30, 1),
+        budget("place", "stock", Some("place"), "coalesce(new.qty, 0) - coalesce(old.qty, 0)", 8, 7),
+        budget("price", "many", Some("k"), "new.price - old.price", 5, 7),
+    ] }))).await;
+    assert_eq!(status, 200, "{set}");
+    let change = |sql: &str| json!({ "workbook": a, "sql": sql, "title": "A change" });
+    let decide = async |cs: &Value| {
+        let (status, v) = server.send(reqwest::Method::POST, &format!("/api/workbooks/{a}/changesets/{}/decide", cs["changeset"].as_str().unwrap()), Some(json!({ "approve": true }))).await;
+        assert_eq!((status, v["state"].as_str()), (200, Some("applied")), "{v}");
+    };
+    let used = async |id: &str| {
+        let (_, v) = server.get(&format!("/api/agents/{cid}/exposure")).await;
+        v["budgets"].as_array().unwrap().iter().find(|b| b["budget"]["id"] == id).unwrap()["used"].as_f64().unwrap()
+    };
+    let hours_ago = |cs: &Value, hours: u64| {
+        let at = alephgrid_server::auth::now_ms() - hours * 3_600_000;
+        server.state.auth.store.txn(|c| Ok(c.execute("UPDATE exposure_usage SET at_ms = ? WHERE changeset = ?", duckdb::params![at as i64, cs["changeset"].as_str().unwrap()])?)).unwrap();
+    };
+
+    // It waited for longer than the window: it still counts, and counts from its approval.
+    let add = "UPDATE orders SET amount = amount + 30 WHERE id = 2";
+    let first = mcp.tool("propose_sql_change", change(add)).await;
+    hours_ago(&first, 50);
+    assert_eq!(used("total").await, 30.0, "it waits");
+    let e = mcp.tool_error("propose_sql_change", change(add)).await;
+    assert!(e.contains("exposure budget"), "{e}");
+    decide(&first).await;
+    assert_eq!(used("total").await, 30.0, "applied just now");
+    let e = mcp.tool_error("propose_sql_change", change(add)).await;
+    assert!(e.contains("exposure budget"), "{e}");
+    hours_ago(&first, 25);
+    assert_eq!(used("total").await, 0.0, "applied before the window");
+
+    // A partial revert gives back what it took back: 15 of 20 here.
+    let two = mcp.tool("propose_sql_change", change("UPDATE orders SET amount = amount + CASE id WHEN 10 THEN 15 ELSE 5 END WHERE id IN (10, 12)")).await;
+    decide(&two).await;
+    assert_eq!(used("total").await, 20.0);
+    ws.ok("sql_change", json!({ "sql": "UPDATE orders SET amount = amount - 1 WHERE id = 12" })).await;
+    let at = format!("/api/workbooks/{a}/changesets/{}/revert", two["changeset"].as_str().unwrap());
+    let (status, plan) = server.get(&format!("{at}-plan")).await;
+    assert_eq!((status, plan["plan"]["conflicted"].as_u64()), (200, Some(1)), "{plan}");
+    let (status, v) = server.send(reqwest::Method::POST, &at, Some(json!({ "plan_digest": plan["plan"]["digest"] }))).await;
+    assert_eq!((status, v["state"].as_str()), (200, Some("partly_reverted")), "{v}");
+    assert_eq!(used("total").await, 5.0);
+
+    // Moved to another place and back, eight more each time: both places had both changes.
+    let there = mcp.tool("propose_sql_change", change("UPDATE stock SET place = 'T1', qty = qty + 8 WHERE id = 1")).await;
+    assert_eq!(there["exposure"][1]["used_after"], json!(8.0), "{there}");
+    decide(&there).await;
+    let e = mcp.tool_error("propose_sql_change", change("UPDATE stock SET place = 'A', qty = qty + 8 WHERE id = 1")).await;
+    assert!(e.contains("exposure budget"), "{e}");
+    // Past the rows a proposal shows, where nothing else stops it.
+    let e = mcp.tool_error("propose_sql_change", change("UPDATE many SET price = CASE id WHEN 199 THEN 'nan'::DOUBLE ELSE price + 1 END WHERE id < 200")).await;
+    assert!(e.contains("not a finite number"), "{e}");
+
+    // Each key moves by 1, but there are more keys than a budget follows.
+    let e = mcp.tool_error("propose_sql_change", change("UPDATE many SET price = price + 1")).await;
+    assert!(e.contains("more keys"), "{e}");
+    mcp.tool("propose_sql_change", change("UPDATE many SET price = price + 1 WHERE id < 1000")).await;
+    assert_eq!(used("price").await, 1.0);
     server.stop().await;
 }
 

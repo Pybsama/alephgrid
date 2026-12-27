@@ -6,14 +6,19 @@
 mod area;
 mod basic;
 mod calccolumn;
+mod calculation;
 mod capabilities;
 mod formula_route;
+mod charts;
 mod gridfeatures;
+mod pagesetup;
+mod pivots;
 mod formulas;
 mod import;
 mod integrity;
 mod links;
 mod tablecells;
+mod tablelook;
 mod recalc;
 mod results;
 mod reports;
@@ -22,6 +27,7 @@ mod tools;
 mod compat;
 mod precision;
 mod props;
+mod protection;
 mod fuzz;
 mod sheets;
 mod sheettables;
@@ -35,11 +41,21 @@ mod governed;
 mod cleanup;
 mod comments;
 mod sheetformat;
+mod cellformat;
 mod security;
 mod storage;
 mod table_formulas;
+mod insertthings;
+mod labelfollow;
+mod carried;
+mod typed;
+mod carrylabels;
+mod tablekeep;
+mod everyday;
 mod views;
+mod whatif;
 mod xlsx;
+mod xlsxparts;
 
 use crate::*;
 use serde_json::Value;
@@ -98,6 +114,11 @@ pub(crate) fn scalar(wb: &Workbook, sql: &str) -> Value {
     let p = wb.preview_query(sql, 2).unwrap();
     assert_eq!(p.rows.len(), 1, "{sql} returned {} rows", p.rows.len());
     p.rows[0][0].clone()
+}
+
+/// Everything said before an export.
+pub(crate) fn export_said(r: &crate::Reader, ods: bool) -> Vec<String> {
+    r.export_notes(ods).unwrap().notes.into_iter().map(|n| n.text).collect()
 }
 
 pub(crate) fn sheet_input(row: u32, column: u32, value: &str) -> SheetInput {

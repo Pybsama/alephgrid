@@ -93,7 +93,7 @@ fn styles_and_formats_survive_an_xlsx_round_trip() {
         Ok(t)
     }).unwrap();
     let st = back.cell_style(0, 0, 0).unwrap();
-    assert_eq!(st, CellStyle { b: true, u: true, s: true, color: Some("#1F4E79".into()), fill: Some("#DDEBF7".into()), size: Some(16), h: Some("right".into()), v: Some("top".into()), wrap: true, num_fmt: Some("0.0".into()), i: false, borders: None });
+    assert_eq!(st, CellStyle { b: true, u: true, s: true, color: Some("#1F4E79".into()), fill: Some("#DDEBF7".into()), size: Some(16), h: Some("right".into()), v: Some("top".into()), wrap: true, num_fmt: Some("0.0".into()), ..Default::default() });
     assert_eq!(shown(&back, 0, 0), "3.1");
 }
 
@@ -104,16 +104,24 @@ fn sheet_find_and_replace() {
     let mut s = Sheets::from_bytes(None).unwrap();
     s.create("S").unwrap();
     s.set(0, &[sheet_input(0, 0, "North"), sheet_input(0, 2, "north pole"), sheet_input(2, 1, "=\"nor\"&\"th\""), sheet_input(3, 0, "south")]).unwrap();
-    let q = |text: &str, match_case: bool, whole: bool, formulas: bool| SheetSearch { text: text.into(), match_case, whole, formulas };
-    let r = s.find(0, &q("north", false, false, false), 0, false, true).unwrap();
+    let q = |text: &str, match_case: bool, whole: bool, formulas: bool| SheetSearch { text: text.into(), match_case, whole, formulas, ..Default::default() };
+    let r = s.find(0, &q("north", false, false, false), 0, false, true, None).unwrap();
     // Values: A1, C1 and B3's result.
     assert_eq!(r.matches, Some(3));
     assert_eq!(r.hits, vec![crate::FindHit { row: 0, columns: vec![0, 2] }, crate::FindHit { row: 2, columns: vec![1] }]);
-    assert_eq!(s.find(0, &q("North", true, false, false), 0, false, true).unwrap().matches, Some(1));
-    assert_eq!(s.find(0, &q("north", false, true, false), 0, false, true).unwrap().matches, Some(2));
+    assert_eq!(s.find(0, &q("North", true, false, false), 0, false, true, None).unwrap().matches, Some(1));
+    assert_eq!(s.find(0, &q("north", false, true, false), 0, false, true, None).unwrap().matches, Some(2));
     // In formulas the formula's text is searched instead.
-    assert_eq!(s.find(0, &q("nor\"", false, false, true), 0, false, true).unwrap().matches, Some(1));
-    assert_eq!(s.find(0, &q("north", false, false, false), 1, true, false).unwrap().hits[0].row, 0);
+    assert_eq!(s.find(0, &q("nor\"", false, false, true), 0, false, true, None).unwrap().matches, Some(1));
+    assert_eq!(s.find(0, &q("north", false, false, false), 1, true, false, None).unwrap().hits[0].row, 0);
+    // Kept to an area, and what a replacement there would do.
+    let area = crate::CellArea { row: 0, column: 1, rows: 3, columns: 2 };
+    let r = s.find(0, &q("north", false, false, false), 0, false, true, Some(area)).unwrap();
+    assert_eq!((r.matches, r.hits), (Some(2), vec![crate::FindHit { row: 0, columns: vec![2] }, crate::FindHit { row: 2, columns: vec![1] }]));
+    let p = s.replace_preview(Some(0), &q("north", false, false, false), "east", Some(area)).unwrap();
+    assert_eq!((p.matches, p.cells, p.formulas), (2, 1, 1));
+    assert_eq!(p.sample, vec![crate::SheetReplaced { sheet: "S".into(), row: 0, column: 2, before: "north pole".into(), after: "east pole".into() }]);
+    assert_eq!(s.replace_preview(None, &q("north", false, false, false), "east", None).unwrap().cells, 2);
     // Replace in values: formulas are left alone; one undo step takes it all back.
     let n = s.replace_all(0, &q("north", false, false, false), "east").unwrap();
     assert_eq!(n, 2);
@@ -172,7 +180,7 @@ fn ranges_sort_by_columns() {
     let rows = [("name", "n"), ("b", "10"), ("a", "9"), ("c", ""), ("a", "2")];
     let inputs: Vec<SheetInput> = rows.iter().enumerate().flat_map(|(i, (x, y))| [sheet_input(i as u32, 0, x), sheet_input(i as u32, 1, y)]).collect();
     s.set(0, &inputs).unwrap();
-    s.sort_range(0, area(0, 0, 5, 2), &[SortBy { column: 0, desc: false }, SortBy { column: 1, desc: true }], true).unwrap();
+    s.sort_range(0, area(0, 0, 5, 2), &[SortBy { column: 0, desc: false, ..Default::default() }, SortBy { column: 1, desc: true, ..Default::default() }], true).unwrap();
     let col = |s: &Sheets, c: u32| (0..5).map(|r| shown(s, r, c)).collect::<Vec<_>>();
     assert_eq!(col(&s, 0), vec!["name", "a", "a", "b", "c"]);
     assert_eq!(col(&s, 1), vec!["n", "9", "2", "10", ""]);
@@ -195,7 +203,7 @@ fn ranges_with_formulas_sort() {
         inputs.push(sheet_input(r, 2, "=$A$2"));
     }
     s.set(0, &inputs).unwrap();
-    s.sort_range(0, area(0, 0, 4, 3), &[SortBy { column: 0, desc: false }], true).unwrap();
+    s.sort_range(0, area(0, 0, 4, 3), &[SortBy { column: 0, desc: false, ..Default::default() }], true).unwrap();
     let col = |s: &Sheets, c: u32| (0..4).map(|r| shown(s, r, c)).collect::<Vec<_>>();
     assert_eq!(col(&s, 0), vec!["n", "1", "2", "3"]);
     assert_eq!(col(&s, 1), vec!["tens", "10", "20", "30"]);
@@ -203,7 +211,7 @@ fn ranges_with_formulas_sort() {
     let b = s.fetch(0, 1, 3, 3).unwrap();
     let typed: Vec<String> = b.rows.iter().map(|r| r[1].clone().and_then(|c| c.2).unwrap_or_default()).collect();
     assert_eq!(typed, vec!["=A2*10", "=A3*10", "=A4*10"]);
-    s.sort_range(0, area(0, 0, 4, 3), &[SortBy { column: 1, desc: true }], true).unwrap();
+    s.sort_range(0, area(0, 0, 4, 3), &[SortBy { column: 1, desc: true, ..Default::default() }], true).unwrap();
     assert_eq!(col(&s, 0), vec!["n", "3", "2", "1"]);
     assert_eq!(col(&s, 1), vec!["tens", "30", "20", "10"]);
     assert!(s.undo().unwrap());
@@ -411,7 +419,7 @@ fn xlsx_part(path: &std::path::Path, name: &str) -> String {
 fn xlsx_file_carries_styles_and_layout() {
     use crate::sheets::{Axis, MergeMode};
     let mut s = sheet();
-    let patch = StylePatch { b: Some(true), i: Some(true), u: Some(true), s: Some(true), color: Some("#1F4E79".into()), fill: Some("#DDEBF7".into()), size: Some(16), h: Some("right".into()), v: Some("top".into()), wrap: Some(true), num_fmt: Some("0.0".into()) };
+    let patch = StylePatch { b: Some(true), i: Some(true), u: Some(true), s: Some(true), color: Some("#1F4E79".into()), fill: Some("#DDEBF7".into()), size: Some(16), h: Some("right".into()), v: Some("top".into()), wrap: Some(true), num_fmt: Some("0.0".into()), ..Default::default() };
     s.set_style(0, area(0, 0, 1, 1), &patch).unwrap();
     s.set_border(0, area(1, 1, 1, 1), "all", "thin").unwrap();
     s.merge(0, &area(5, 0, 1, 3), MergeMode::Merge).unwrap();
@@ -472,4 +480,27 @@ fn cached_value_export_notes_name_the_right_cell() {
     let dir = tempfile::tempdir().unwrap();
     let notes = s.export_xlsx_cached(&dir.path().join("out.xlsx"), &["SUM".to_string()]).unwrap();
     assert_eq!(notes, vec!["S!C2: =SUM(1,2) is exported as its value \"3\"".to_string()]);
+}
+
+/// A name that is refused says the rule it breaks.
+#[test]
+fn refused_sheet_names_say_the_rule() {
+    let mut s = Sheets::from_bytes(None).unwrap();
+    s.create("One").unwrap();
+    s.create("Two").unwrap();
+    let long = "Quarterly revenue by region and product line";
+    for (name, why) in [
+        (long, "sheet names can have up to 31 characters; this one has 44"),
+        ("Summary Q1/Q2?", "sheet names cannot contain / or ?"),
+        (" ", "a sheet needs a name"),
+        ("two", "there is already a sheet named “two”"),
+    ] {
+        assert_eq!(s.rename(0, name).unwrap_err().to_string(), why);
+    }
+    assert!(s.create(long).is_err());
+    assert_eq!(s.list().len(), 2, "a refused sheet is not made");
+    s.rename(0, &long[..31]).unwrap();
+    // The same name in other letters is the sheet's own.
+    s.rename(1, "TWO").unwrap();
+    assert_eq!(s.info(1).unwrap().name, "TWO");
 }

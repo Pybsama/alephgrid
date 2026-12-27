@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::series::{Series, SeriesCell};
+use crate::sheetlabels::Along;
+use super::links::{LINK_SHEET, SPILL_PREFIX};
 use super::{SheetInput, Sheets, MAX_BULK_CELLS, MAX_COLUMNS, MAX_ROWS};
 
 /// A named cell or range. `scope` is the sheet index of a sheet-level name, `null` for a
@@ -51,6 +53,19 @@ pub struct CellDetail {
 pub struct FormulaProblem {
     pub message: String,
     pub position: u32,
+}
+
+/// What the parser says of a sign that stands where a value belongs, without its own word for the
+/// sign: `Unexpected token: 'PRODUCT'` is the `/` of `=2*/3`.
+fn in_words(message: String, body: &str, position: usize) -> String {
+    if !message.starts_with("Unexpected token: '") {
+        return message;
+    }
+    let rest: String = body.chars().skip(position).collect();
+    let mut signs = rest.trim_start().chars();
+    let Some(first) = signs.next() else { return message };
+    let second = signs.next().filter(|c| matches!((first, c), ('<', '=' | '>') | ('>', '=')));
+    format!("A value is missing before \"{first}{}\"", second.map(String::from).unwrap_or_default())
 }
 
 /// A rectangle of cells, 0-based.
@@ -99,12 +114,60 @@ pub struct PastedCell {
     pub formula: Option<String>,
 }
 
+/// Lines around one pasted cell, each a border style (`thin`, `medium`, `thick`, `double`,
+/// `dotted`, `mediumdashed`) with a colour after it if it has one: `thin #FF0000`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, TS)]
+pub struct PastedBorder {
+    /// The cell, counted from the first pasted one.
+    pub row: u32,
+    pub column: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub top: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub right: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub bottom: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub left: Option<String>,
+}
+
+/// What pasted cells bring besides their values and formats.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, TS)]
+pub struct PasteShape {
+    /// Merged areas, counted from the first pasted cell. Merges they meet are taken apart.
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<CellArea>>")]
+    pub merged: Vec<CellArea>,
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<PastedBorder>>")]
+    pub borders: Vec<PastedBorder>,
+    /// Widths of the pasted columns in pixels; `null` leaves a column as it is.
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<Option<u32>>>")]
+    pub widths: Vec<Option<u32>>,
+}
+
+/// A line of a pasted border.
+fn border_item(line: &str) -> Result<ironcalc::base::types::BorderItem> {
+    let (style, color) = line.split_once(' ').unwrap_or((line, "#000000"));
+    if color.len() != 7 || !color.starts_with('#') || !color[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("a border's colour is written #RRGGBB");
+    }
+    serde_json::from_value(serde_json::json!({ "style": style, "color": color })).map_err(|_| anyhow!("unknown border {style:?}"))
+}
+
 /// One source cell, read before anything is written.
 struct Source {
     input: Option<String>,
     is_text: bool,
     value: Option<String>,
     value_is_text: bool,
+    /// The format of a date or time.
+    date: Option<String>,
 }
 
 impl CellArea {
@@ -270,7 +333,7 @@ impl Sheets {
         let m = self.model()?;
         let (r, c) = (row as i32 + 1, column as i32 + 1);
         let display = m.get_formatted_cell_value(index, r, c).map_err(|e| anyhow!(e))?;
-        let content = m.get_cell_content(index, r, c).map_err(|e| anyhow!(e))?;
+        let content = self.seen_content(index, r, c);
         let refusal = self.refusal(&content).cloned();
         let input = self.shown_input(index, content);
         let cell = m.get_model().workbook.worksheet(index).map_err(|e| anyhow!(e))?.cell(r, c).map(|c| c.into_owned());
@@ -286,6 +349,10 @@ impl Sheets {
             (Some(e), Some(message)) => Some(CellError { origin: String::new(), message, ..e }),
             (e, _) => e,
         };
+        // The sheets that hold what table cells work out are not ones to go to, or to name.
+        let ours = |text: &str| text.contains(LINK_SHEET) || text.contains(SPILL_PREFIX);
+        let told = |text: String| if ours(&text) { String::new() } else { text };
+        let error = error.map(|e| CellError { origin: told(e.origin), message: told(e.message), ..e });
         Ok(CellDetail { input, display, error })
     }
 
@@ -307,6 +374,7 @@ impl Sheets {
             Node::ParseErrorKind { message, position, .. } => {
                 // `position` counts characters of `body`; report it in the typed text.
                 let before = formula[..lead].chars().count() + 1;
+                let message = in_words(message, body, position);
                 Some(FormulaProblem { message, position: (before + position.min(body.chars().count())) as u32 })
             }
             _ => None,
@@ -326,12 +394,15 @@ impl Sheets {
                 let (r, c) = ((area.row + dr) as i32 + 1, (area.column + dc) as i32 + 1);
                 let cell = ws.cell(r, c).map(|c| c.into_owned());
                 let source = match cell {
-                    None | Some(Cell::EmptyCell { .. }) => Source { input: None, is_text: false, value: None, value_is_text: false },
+                    None | Some(Cell::EmptyCell { .. }) => Source { input: None, is_text: false, value: None, value_is_text: false, date: None },
                     // Spilled values belong to their anchor formula, which is copied instead.
-                    Some(Cell::SpillCell { .. }) => Source { input: None, is_text: false, value: None, value_is_text: false },
+                    Some(Cell::SpillCell { .. }) => Source { input: None, is_text: false, value: None, value_is_text: false, date: None },
                     Some(cell) => {
-                        let input = m.get_cell_content(index, r, c).map_err(|e| anyhow!(e))?;
-                        let is_text = matches!(cell, Cell::SharedString { .. });
+                        let (input, is_text) = m.get_cell_content_to_carry(index, r, c).map_err(|e| anyhow!(e))?;
+                        let date = match cell {
+                            Cell::NumberCell { .. } => Some(m.get_cell_style(index, r, c).map_err(|e| anyhow!(e))?.num_fmt),
+                            _ => None,
+                        }.filter(|f| ironcalc::base::formatter::lexer::is_likely_date_number_format(f));
                         let value = m.get_model().get_cell_value_by_index(index, r, c).map_err(|e| anyhow!(e))?;
                         let (value, value_is_text) = match value {
                             ironcalc::base::cell::CellValue::None => (None, false),
@@ -343,7 +414,7 @@ impl Sheets {
                             ironcalc::base::cell::CellValue::Number(n) => (Some(format!("{n}")), false),
                             ironcalc::base::cell::CellValue::Boolean(b) => (Some(if b { "TRUE" } else { "FALSE" }.to_string()), false),
                         };
-                        Source { input: Some(input), is_text, value, value_is_text }
+                        Source { input: Some(input), is_text, value, value_is_text, date }
                     }
                 };
                 row.push(source);
@@ -376,7 +447,7 @@ impl Sheets {
         Ok(format!("={}", to_localized_string(&node, &target, locale, language)))
     }
 
-    fn style_grid(&self, index: u32, area: &CellArea) -> Result<Vec<Vec<ironcalc::base::types::Style>>> {
+    pub(super) fn style_grid(&self, index: u32, area: &CellArea) -> Result<Vec<Vec<ironcalc::base::types::Style>>> {
         let m = self.model()?;
         (0..area.rows)
             .map(|dr| (0..area.columns).map(|dc| m.get_cell_style(index, (area.row + dr) as i32 + 1, (area.column + dc) as i32 + 1).map_err(|e| anyhow!(e))).collect())
@@ -385,7 +456,7 @@ impl Sheets {
 
     /// Write `inputs` (text flags keep text text) and optionally `styles` over `target`,
     /// as one undo step.
-    fn write(&mut self, index: u32, inputs: Vec<(SheetInput, bool)>, styles: Option<(CellArea, Vec<Vec<ironcalc::base::types::Style>>)>) -> Result<()> {
+    pub(super) fn write(&mut self, index: u32, inputs: Vec<(SheetInput, bool)>, styles: Option<(CellArea, Vec<Vec<ironcalc::base::types::Style>>)>) -> Result<()> {
         let groups = self.undo_groups.len();
         let result = (|| {
             self.set_values(index, &inputs)?;
@@ -405,7 +476,7 @@ impl Sheets {
     }
 
     /// Fold the undo groups recorded since `len` into one user step.
-    fn merge_groups_since(&mut self, len: usize) {
+    pub(crate) fn merge_groups_since(&mut self, len: usize) {
         if self.undo_groups.len() > len + 1 {
             let total: u32 = self.undo_groups.drain(len..).sum();
             self.undo_groups.push(total);
@@ -444,7 +515,8 @@ impl Sheets {
                 inputs.push((SheetInput { row, column, value, base: None }, s.is_text));
             }
         }
-        self.write(index, inputs, Some((area, styles)))
+        self.write(index, inputs, Some((area, styles)))?;
+        self.carry_values(index, span, area, if direction == FillDirection::Down { Along::Rows } else { Along::Columns })
     }
 
     /// Drag the fill handle: extend `source` to `target`, which contains it and grows it in
@@ -527,7 +599,8 @@ impl Sheets {
                 inputs.push((SheetInput { row, column, value, base: None }, text));
             }
         }
-        self.write(index, inputs, Some((target, styles)))
+        self.write(index, inputs, Some((target, styles)))?;
+        self.carry_values(index, source, target, if vertical { Along::Rows } else { Along::Columns })
     }
 
     /// The block of filled cells around `(row, column)`, bounded by empty rows and columns
@@ -598,6 +671,7 @@ impl Sheets {
         let sources = self.read_area(from, &source)?;
         let source_styles = if matches!(mode, PasteMode::All | PasteMode::Formats) { Some(self.style_grid(from, &source)?) } else { None };
         let mut inputs = Vec::new();
+        let mut dates = Vec::new();
         let mut styles = vec![vec![ironcalc::base::types::Style::default(); target.columns as usize]; target.rows as usize];
         for tr in 0..target.rows {
             for tc in 0..target.columns {
@@ -618,11 +692,34 @@ impl Sheets {
                         None => (String::new(), false),
                     },
                 };
+                if let (PasteMode::Formulas, Some(code)) = (mode, &s.date) {
+                    dates.push((row, column, code.clone()));
+                }
                 inputs.push((SheetInput { row, column, value, base: None }, text));
             }
         }
         let styles = source_styles.map(|_| (target, styles));
+        let groups = self.undo_groups.len();
         self.write(index, inputs, styles)?;
+        // A date without its format would be a number that nobody knows.
+        self.follow_dates(index, dates)?;
+        self.merge_groups_since(groups);
+        Ok(target)
+    }
+
+    /// [`Self::paste_over`], and the pasted columns take the widths of the copied ones; one
+    /// undo step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paste_with_widths(&mut self, from: u32, source: CellArea, index: u32, at: (u32, u32), mode: PasteMode, size: Option<(u32, u32)>) -> Result<CellArea> {
+        let groups = self.undo_groups.len();
+        let (_, shown) = self.shown_lines(from, &source)?;
+        let set = self.layout(from)?.columns;
+        let widths: Vec<u32> = shown.iter().map(|c| set.iter().find(|l| l.index == source.column + *c).map_or(super::layout::GRID_COLUMN_WIDTH as u32, |l| l.size)).collect();
+        let target = self.paste_over(from, source, index, at, mode, false, size)?;
+        for c in 0..target.columns {
+            self.resize(index, super::Axis::Columns, target.column + c, 1, widths[c as usize % widths.len()])?;
+        }
+        self.merge_groups_since(groups);
         Ok(target)
     }
 
@@ -634,6 +731,12 @@ impl Sheets {
     /// otherwise its value is pasted. Text starting with `=` stays text. Every format is
     /// checked before the first change; one undo step.
     pub fn paste_cells(&mut self, index: u32, at: (u32, u32), cells: &[Vec<PastedCell>], mode: PasteMode) -> Result<CellArea> {
+        self.paste_shaped(index, at, cells, mode, &PasteShape::default())
+    }
+
+    /// [`Self::paste_cells`] with merges, borders and column widths. Merges come with `all`,
+    /// borders with every mode that takes formats, widths whenever they are given.
+    pub fn paste_shaped(&mut self, index: u32, at: (u32, u32), cells: &[Vec<PastedCell>], mode: PasteMode, shape: &PasteShape) -> Result<CellArea> {
         self.check_index(index)?;
         let columns = cells.iter().map(|r| r.len()).max().unwrap_or(0);
         if columns == 0 {
@@ -647,7 +750,27 @@ impl Sheets {
             PasteMode::Formats => (false, true),
         };
         let formulas = matches!(mode, PasteMode::All | PasteMode::Formulas);
+        let inside = |row: u32, column: u32, rows: u32, columns: u32| {
+            row as u64 + rows as u64 <= target.rows as u64 && column as u64 + columns as u64 <= target.columns as u64
+        };
+        if shape.merged.iter().any(|a| a.rows == 0 || a.columns == 0 || !inside(a.row, a.column, a.rows, a.columns))
+            || shape.borders.iter().any(|b| !inside(b.row, b.column, 1, 1))
+            || shape.widths.len() > columns
+        {
+            bail!("merged cells, borders and widths belong to the pasted cells");
+        }
+        if shape.widths.iter().flatten().any(|w| !(4..=2000).contains(w)) {
+            bail!("sizes are 4 to 2000 pixels");
+        }
+        let mut borders = Vec::new();
+        if formats {
+            for b in &shape.borders {
+                let line = |s: &Option<String>| s.as_deref().map(border_item).transpose();
+                borders.push((b.row as usize, b.column as usize, line(&b.top)?, line(&b.right)?, line(&b.bottom)?, line(&b.left)?));
+            }
+        }
         let mut patches = Vec::new();
+        let mut dates = Vec::new();
         let mut inputs = Vec::with_capacity(if values { target.cells() as usize } else { 0 });
         for (dr, row) in cells.iter().enumerate() {
             for dc in 0..columns {
@@ -655,15 +778,24 @@ impl Sheets {
                 let cell = row.get(dc);
                 if formats {
                     if let Some(style) = cell.and_then(|p| p.style.as_ref()) {
-                        patches.push((r, c, style.paths()?));
+                        patches.push((r, c, self.style_paths(style)?));
                     }
                 }
                 if !values {
                     continue;
                 }
                 let formula = cell.and_then(|p| p.formula.as_deref()).filter(|_| formulas).and_then(|f| self.pasted_formula(index, r, c, f));
+                // A date was written by its own format, and is read by it.
+                let code = cell.filter(|p| !p.text).and_then(|p| p.style.as_ref()?.num_fmt.as_deref()).filter(|f| ironcalc::base::formatter::lexer::is_likely_date_number_format(f));
+                let date = code.and_then(|f| Some((super::times::date_in(cell?.value.trim(), f)?, f)));
+                if let (Some((_, f)), None, false) = (date, &formula, formats) {
+                    dates.push((r, c, f.to_string()));
+                }
                 let (value, text) = match (cell, formula) {
                     (_, Some(f)) => (f, false),
+                    // A cell for text takes the date as the text it was.
+                    (Some(p), None) if date.is_some() && !formats && self.number_format(index, r, c)? == "@" => (super::literal_text(&p.value), true),
+                    (Some(_), None) if date.is_some() => (date.map(|(n, _)| n.to_string()).unwrap_or_default(), false),
                     (Some(p), None) if p.text => (super::literal_text(&p.value), true),
                     (Some(p), None) => (p.value.clone(), p.value.starts_with('=')),
                     (None, None) => (String::new(), false),
@@ -673,8 +805,14 @@ impl Sheets {
         }
         let groups = self.undo_groups.len();
         let result = (|| {
+            // Merges in the way go first: a covered cell would hide what is pasted into it.
+            let merges = if mode == PasteMode::All { &shape.merged[..] } else { &[] };
+            if !merges.is_empty() {
+                self.merge(index, &target, super::MergeMode::Unmerge)?;
+            }
             if values {
                 self.set_values(index, &inputs)?;
+                self.follow_dates(index, dates)?;
             }
             let m = self.model_mut()?;
             let mut entries = 0;
@@ -688,8 +826,18 @@ impl Sheets {
                     for (dc, style) in line.iter_mut().enumerate() {
                         let (r, c) = (target.row as i32 + 1 + dr as i32, target.column as i32 + 1 + dc as i32);
                         let filled = !m.get_cell_content(index, r, c).unwrap_or_default().is_empty();
-                        style.quote_prefix = filled && m.get_cell_style(index, r, c).is_ok_and(|s| s.quote_prefix);
+                        let Some(now) = m.get_cell_style(index, r, c).ok().filter(|_| filled) else { continue };
+                        style.quote_prefix = now.quote_prefix;
+                        // A pasted date or time is a number now: without its format it would show as one.
+                        let written = cells[dr].get(dc).is_some_and(|p| !p.text && p.value.trim().parse::<f64>().is_err());
+                        if values && written && ironcalc::base::formatter::lexer::is_likely_date_number_format(&now.num_fmt) {
+                            style.num_fmt = now.num_fmt;
+                        }
                     }
+                }
+                for (r, c, top, right, bottom, left) in &borders {
+                    let b = &mut plain[*r][*c].border;
+                    (b.top, b.right, b.bottom, b.left) = (top.clone(), right.clone(), bottom.clone(), left.clone());
                 }
                 m.set_selected_sheet(index).map_err(|e| anyhow!(e))?;
                 let (r0, c0) = (target.row as i32 + 1, target.column as i32 + 1);
@@ -707,6 +855,14 @@ impl Sheets {
             }
             if entries > 0 {
                 self.record(entries);
+            }
+            for a in merges.iter().filter(|a| a.rows as u64 * a.columns as u64 > 1) {
+                self.merge(index, &CellArea { row: at.0 + a.row, column: at.1 + a.column, ..*a }, super::MergeMode::Merge)?;
+            }
+            for (i, width) in shape.widths.iter().enumerate() {
+                if let Some(width) = width {
+                    self.resize(index, super::Axis::Columns, at.1 + i as u32, 1, *width)?;
+                }
             }
             Ok(())
         })();
@@ -772,6 +928,8 @@ impl Sheets {
         if index != from {
             self.moved(index);
         }
+        let (from, to) = (self.sheet_id(from)?, self.sheet_id(index)?);
+        self.carried.push(crate::sheetlabels::LabelMove::Cells { from, source, to, target });
         Ok(target)
     }
 }
@@ -1191,6 +1349,50 @@ mod tests {
         assert!(s.paste_cells(0, (0, 0), &bad, PasteMode::All).is_err());
         assert!(content(&s, 0, 0, 0).is_empty());
         assert!(s.paste_cells(0, (0, 0), &[], PasteMode::All).is_err(), "nothing to paste");
+    }
+
+    #[test]
+    fn copied_cells_paste_with_their_column_widths_in_one_step() {
+        let mut s = sheets();
+        s.set(0, &[input(0, 0, "a"), input(0, 1, "b")]).unwrap();
+        s.resize(0, super::super::Axis::Columns, 0, 1, 200).unwrap();
+        let steps = s.undo_groups.len();
+        s.paste_with_widths(0, CellArea { row: 0, column: 0, rows: 1, columns: 2 }, 0, (3, 4), PasteMode::All, None).unwrap();
+        assert_eq!(s.undo_groups.len(), steps + 1, "one step");
+        assert_eq!((display(&s, 0, 3, 4), display(&s, 0, 3, 5)), ("a".into(), "b".into()));
+        assert_eq!(s.layout(0).unwrap().columns.iter().map(|l| (l.index, l.size)).collect::<Vec<_>>(), vec![(0, 200), (4, 200)]);
+    }
+
+    #[test]
+    fn a_pasted_table_keeps_its_merges_borders_and_widths_in_one_step() {
+        let mut s = sheets();
+        s.set(0, &[input(1, 1, "old")]).unwrap();
+        s.merge(0, &CellArea { row: 1, column: 1, rows: 1, columns: 2 }, super::super::MergeMode::Merge).unwrap();
+        let steps = s.undo_groups.len();
+        let cell = |v: &str| PastedCell { value: v.into(), text: false, style: None, formula: None };
+        let cells = vec![vec![cell("Title"), cell("")], vec![cell("1"), cell("2")]];
+        let shape = PasteShape {
+            merged: vec![CellArea { row: 0, column: 0, rows: 1, columns: 2 }],
+            borders: vec![PastedBorder { row: 1, column: 0, top: Some("thin #FF0000".into()), left: Some("double".into()), ..Default::default() }],
+            widths: vec![Some(200), None],
+        };
+        s.paste_shaped(0, (0, 1), &cells, PasteMode::All, &shape).unwrap();
+        assert_eq!(s.undo_groups.len(), steps + 1, "one step");
+        let layout = s.layout(0).unwrap();
+        assert_eq!(layout.merged, vec![CellArea { row: 0, column: 1, rows: 1, columns: 2 }]);
+        assert_eq!(layout.columns.iter().map(|l| (l.index, l.size)).collect::<Vec<_>>(), vec![(1, 200)]);
+        assert_eq!((display(&s, 0, 1, 1), display(&s, 0, 1, 2)), ("1".into(), "2".into()));
+        let border = s.model().unwrap().get_cell_style(0, 2, 2).unwrap().border;
+        assert!(border.top.is_some() && border.left.is_some() && border.right.is_none(), "{border:?}");
+        // What does not belong to the pasted cells is refused before anything changes.
+        for bad in [
+            PasteShape { merged: vec![CellArea { row: 1, column: 0, rows: 2, columns: 1 }], ..Default::default() },
+            PasteShape { borders: vec![PastedBorder { row: 0, column: 0, top: Some("thin red".into()), ..Default::default() }], ..Default::default() },
+            PasteShape { widths: vec![Some(1)], ..Default::default() },
+        ] {
+            assert!(s.paste_shaped(0, (5, 0), &cells, PasteMode::All, &bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(s.undo_groups.len(), steps + 1);
     }
 
     #[test]

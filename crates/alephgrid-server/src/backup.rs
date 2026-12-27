@@ -208,7 +208,7 @@ pub fn backup_online(state: &Shared, dest: &Path) -> Result<BackupManifest> {
     let result = (|| {
         let mut entries = Vec::new();
         let mut files = FileList::new();
-        for listing in state.list()? {
+        for listing in state.list_all()? {
             let id = listing.meta.id.clone();
             let handle = state.get(&id)?;
             let dir = dest.join(&id);
@@ -536,7 +536,7 @@ pub fn run_online(state: &Shared, trigger: &'static str, by: Option<&crate::auth
     let root = root(&state.config);
     let result = (|| -> Result<Made> {
         std::fs::create_dir_all(&root).with_context(|| format!("creating the backup directory {}", root.display()))?;
-        let needed: u64 = state.list()?.iter().map(|w| crate::state::database_bytes(&state.workbook_dir(&w.meta.id))).sum();
+        let needed: u64 = state.list_all()?.iter().map(|w| crate::state::database_bytes(&state.workbook_dir(&w.meta.id))).sum();
         if let Some(free) = free_bytes(&root) {
             if free < needed + needed / 10 + (64 << 20) {
                 bail!(alephgrid_core::limits::TooLarge(format!(
@@ -641,7 +641,7 @@ pub fn start_schedule(state: &Shared) -> Option<tokio::task::JoinHandle<()>> {
             let st = s.clone();
             wait = match tokio::task::spawn_blocking(move || run_online(&st, "schedule", None)).await {
                 Ok(Ok(made)) => {
-                    tracing::info!("scheduled backup {} made: {} workbook(s), {} older removed", made.name, made.manifest.workbooks.len(), made.removed);
+                    tracing::info!("scheduled backup {} made: {}, {} older removed", made.name, alephgrid_core::words::counted(made.manifest.workbooks.len() as u64, "workbook"), made.removed);
                     every
                 }
                 Ok(Err(e)) if matches!(e.downcast_ref::<crate::auth::Denied>(), Some(crate::auth::Denied::Conflict(_))) => Duration::from_secs(60),
@@ -953,7 +953,7 @@ pub fn command(args: Vec<String>) -> Result<()> {
     } else {
         for r in &results {
             if r.ok() {
-                println!("ok       {}: {} workbook(s), {} bytes{}{}{}{}", r.name, r.workbooks, r.bytes, if r.keys { ", keys sealed" } else { "" }, if r.deep { ", each opened" } else { "" }, r.content_id.as_deref().map(|c| format!(", content id {}", &c[..16])).unwrap_or_default(), if r.signature == "valid" { ", signed" } else { "" });
+                println!("ok       {}: {}, {}{}{}{}{}", r.name, alephgrid_core::words::counted(r.workbooks as u64, "workbook"), alephgrid_core::words::counted(r.bytes, "byte"), if r.keys { ", keys sealed" } else { "" }, if r.deep { ", each opened" } else { "" }, r.content_id.as_deref().map(|c| format!(", content id {}", &c[..16])).unwrap_or_default(), if r.signature == "valid" { ", signed" } else { "" });
             } else {
                 println!("DAMAGED  {}:", r.name);
                 for p in &r.problems {
@@ -963,7 +963,7 @@ pub fn command(args: Vec<String>) -> Result<()> {
         }
     }
     if bad > 0 {
-        bail!("{bad} of {} backup(s) failed verification", results.len());
+        bail!("{bad} of {} failed verification", alephgrid_core::words::counted(results.len() as u64, "backup"));
     }
     Ok(())
 }

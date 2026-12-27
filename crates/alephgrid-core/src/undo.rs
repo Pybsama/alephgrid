@@ -206,11 +206,12 @@ fn count(conn: &Connection, sql: &str) -> Result<u64> {
 /// Drop row copies nothing refers to any more.
 pub(crate) fn drop_unused(conn: &Connection) -> Result<()> {
     let unused: Vec<String> = conn
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT table_name FROM duckdb_tables()
              WHERE schema_name = 'main' AND database_name = current_database() AND starts_with(table_name, '_rf_undo_')
-               AND table_name NOT IN (SELECT before_rows FROM _rf_undo UNION ALL SELECT after_rows FROM _rf_undo UNION ALL {})",
-            crate::steps::column_copies()
+               AND table_name NOT IN (SELECT before_rows FROM _rf_undo UNION ALL SELECT after_rows FROM _rf_undo UNION ALL {} UNION ALL {})",
+            crate::steps::column_copies(),
+            crate::tablekeep::copies()
         ))?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
@@ -279,7 +280,7 @@ fn shape(conn: &Connection, e: &Entry, what: &str) -> Result<Shape> {
         let n = count(conn, &format!("SELECT count(*) FROM main.{b} b WHERE b.{c_} IS NOT NULL AND b.{ID} NOT IN (SELECT {ID} FROM main.{a})"))?;
         if n > 0 {
             let name = if is_gone(c) { gone_name(c) } else { c };
-            bail!(Conflict::moved(format!("{what}: column {name:?} was deleted since, and {n} row(s) to bring back had values in it")));
+            bail!(Conflict::moved(format!("{what}: column {name:?} was deleted since, and {} to bring back had values in it", crate::words::counted(n, "row"))));
         }
     }
     Ok(shape)
@@ -354,7 +355,7 @@ impl Workbook {
         if count(&self.conn, &format!("SELECT count(*) FROM main.{t} WHERE {condition}"))? > MAX_UNDO_ROWS {
             // Too large to keep, and too large to track who wrote what (provenance.rs).
             crate::provenance::forget(&self.conn, table)?;
-            self.block_step(format!("it changed more than {MAX_UNDO_ROWS} rows of {table:?}"));
+            self.block_step(format!("it changed more than {} rows of {table:?}", crate::words::grouped(MAX_UNDO_ROWS)));
             return Ok(None);
         }
         let before = side_table(self.txn_revision, "b");
@@ -379,7 +380,7 @@ impl Workbook {
         let t = ident(&table);
         let rows = count(&self.conn, &format!("SELECT (SELECT count(*) FROM main.{t} WHERE {condition}) + (SELECT count(*) FROM main.{})", ident(&before)))?;
         if twice || rows > 2 * MAX_UNDO_ROWS {
-            self.block_step(if twice { "it changed rows in two ways at once".to_string() } else { format!("it changed more than {MAX_UNDO_ROWS} rows of {table:?}") });
+            self.block_step(if twice { "it changed rows in two ways at once".to_string() } else { format!("it changed more than {} rows of {table:?}", crate::words::grouped(MAX_UNDO_ROWS)) });
             self.conn.execute(&format!("DELETE FROM _rf_undo WHERE revision = {revision}"), [])?;
             return drop_unused(&self.conn);
         }
@@ -398,7 +399,8 @@ impl Workbook {
 
     /// Take back (or put back) the step whose latest revision is `revision`, or without one the
     /// caller's own latest step that changed rows (`redo`: the one they undid last). `None`
-    /// when there is nothing to take back. See the module docs for what is refused.
+    /// when there is nothing to take back; an error when that step cannot be undone. See the
+    /// module docs for what is refused.
     pub fn undo_change(&mut self, revision: Option<u64>, redo: bool) -> Result<Option<UndoOutcome>> {
         self.mutating(if redo { "redo" } else { "undo" }, None, |wb| wb.undo_in_txn(revision, redo))
     }
@@ -407,8 +409,8 @@ impl Workbook {
         let (undone, out) = match revision {
             Some(r) => (r, self.flip_step(self.step_of_revision(r)?, None)?),
             None => {
-                let Some(next) = self.next_step(redo, Kinds::Rows)? else { return Ok(None) };
-                (next.last, self.flip_step(next.step, Some(redo))?)
+                let Some(found) = self.flip_next(redo, Kinds::Rows)? else { return Ok(None) };
+                found
             }
         };
         let table = out.table.or_else(|| out.tables.into_iter().next()).unwrap_or_default();
@@ -451,6 +453,18 @@ impl Workbook {
         let plan = self.plan_of(&e, key_columns, exclude);
         let _ = self.conn.execute_batch("DROP TABLE IF EXISTS temp._rf_revert_conflicts; DROP TABLE IF EXISTS temp._rf_revert_exclude;");
         plan
+    }
+
+    /// Run `f` with what a partial revert of revision `revision` would leave as it is: its
+    /// table, the names of the copies before and after the change, and a query of the ids of
+    /// the rows left. Writes nothing.
+    pub(crate) fn with_rows_left<T>(&self, revision: u64, key_columns: &[String], exclude: Option<&ExcludeKeys>, f: impl FnOnce(&str, &str, &str, &str) -> Result<T>) -> Result<T> {
+        let e = self.revertible(revision)?;
+        let out = self.plan_of(&e, key_columns, exclude).and_then(|_| {
+            f(&e.table, &format!("main.{}", ident(&e.before)), &format!("main.{}", ident(&e.after)), "SELECT id FROM temp._rf_revert_conflicts")
+        });
+        let _ = self.conn.execute_batch("DROP TABLE IF EXISTS temp._rf_revert_conflicts; DROP TABLE IF EXISTS temp._rf_revert_exclude;");
+        out
     }
 
     fn revertible(&self, revision: u64) -> Result<Entry> {
@@ -547,7 +561,8 @@ impl Workbook {
         )?;
         // Keys as people read them, when the caller named the key columns.
         let label = if key_columns.is_empty() || key_columns.iter().any(|k| !shape.common.contains(k)) {
-            "NULL".to_string()
+            // With its type: a plain NULL column has none that can be read.
+            "CAST(NULL AS VARCHAR)".to_string()
         } else {
             let parts: Vec<String> = key_columns.iter().map(|k| format!("{} || '=' || coalesce(CAST(r.{} AS VARCHAR), 'NULL')", lit(k), ident(k))).collect();
             if parts.len() == 1 { parts[0].clone() } else { format!("'(' || {} || ')'", parts.join(" || ', ' || ")) }
@@ -610,9 +625,8 @@ impl Workbook {
         };
         let inserted = format!("a.{ID} NOT IN (SELECT {ID} FROM main.{b})");
         let deleted = format!("b.{ID} NOT IN (SELECT {ID} FROM main.{a})");
-        // Period locks: what it brings back and takes away, untouched rows only.
-        self.refuse_locked(&e.table, &format!("SELECT * FROM main.{b} WHERE {ID} NOT IN {keep}"))?;
-        self.refuse_locked(&e.table, &format!("SELECT * FROM main.{a} WHERE {ID} NOT IN {keep}"))?;
+        // Period locks: the rows it changes or takes away, as they are now.
+        self.refuse_locked(&e.table, &format!("SELECT * FROM main.{t} WHERE {ID} IN (SELECT {ID} FROM main.{a}) AND {ID} NOT IN {keep}"))?;
         let conn2 = &self.conn;
         let removed = conn2.execute(&format!("DELETE FROM main.{t} WHERE {ID} IN (SELECT {ID} FROM main.{a} a WHERE {inserted}) AND {ID} NOT IN {keep}"), [])? as u64;
         let restored = conn2.execute(&format!("INSERT INTO main.{t} BY NAME SELECT {cols} FROM main.{b} b WHERE {deleted} AND b.{ID} NOT IN {keep}"), [])? as u64;
@@ -631,6 +645,8 @@ impl Workbook {
                 [],
             )? as u64);
         }
+        // And the rows it changed or brought back, as they are after it.
+        self.refuse_locked(&e.table, &format!("SELECT * FROM main.{t} WHERE {ID} IN (SELECT {ID} FROM main.{b}) AND {ID} NOT IN {keep}"))?;
         storage::touch_table(conn2, &e.table)?;
         crate::provenance::forget_revision(conn2, &e.table, e.revision)?;
         if removed > 0 || restored > 0 {
@@ -647,9 +663,9 @@ impl Workbook {
         let conn = &self.conn;
         let shape = shape(conn, e, what)?;
         let (t, b, a) = (ident(&e.table), ident(&e.before), ident(&e.after));
-        // Period locks (locks.rs): undoing may neither bring back nor take away locked rows.
-        self.refuse_locked(&e.table, &format!("SELECT * FROM main.{b}"))?;
-        self.refuse_locked(&e.table, &format!("SELECT * FROM main.{a}"))?;
+        // Period locks (locks.rs): the rows it changes or takes away, as they are now. The copies
+        // may show a date the row had once.
+        self.refuse_locked(&e.table, &format!("SELECT * FROM main.{t} WHERE {ID} IN (SELECT {ID} FROM main.{a})"))?;
         // The rows hold what the copy does, and nothing in columns added since.
         let mut differs: Vec<String> = shape.data().map(|c| format!("t.{c} IS DISTINCT FROM a.{c}", c = ident(c))).collect();
         differs.extend(shape.added.iter().map(|c| format!("t.{} IS NOT NULL", ident(c))));
@@ -662,7 +678,7 @@ impl Workbook {
             &format!("SELECT count(*) FROM main.{a} a LEFT JOIN main.{t} t ON t.{ID} = a.{ID} WHERE {inserted} AND (t.{ID} IS NULL OR {differs})"),
         )?;
         if n > 0 {
-            problems.push(format!("{n} row(s) it added were changed or deleted"));
+            problems.push(format!("{} it added {} changed or deleted", crate::words::counted(n, "row"), crate::words::either(n, "was", "were")));
         }
         // Cells it set must still hold what it wrote.
         for (column, ids) in &e.cells {
@@ -680,18 +696,18 @@ impl Workbook {
                 ),
             )?;
             if n > 0 {
-                problems.push(format!("{n} cell(s) of {column:?} it set were changed or their rows deleted"));
+                problems.push(format!("{} of {column:?} it set {} changed or deleted with the row", crate::words::counted(n, "cell"), crate::words::either(n, "was", "were")));
             }
         }
         // Rows it deleted must still be gone, and their places in the order free.
         let deleted = format!("b.{ID} NOT IN (SELECT {ID} FROM main.{a})");
         let back = count(conn, &format!("SELECT count(*) FROM main.{b} b JOIN main.{t} t ON t.{ID} = b.{ID} WHERE {deleted}"))?;
         if back > 0 {
-            problems.push(format!("{back} row(s) it deleted are back"));
+            problems.push(format!("{} it deleted {} back", crate::words::counted(back, "row"), crate::words::either(back, "is", "are")));
         }
         let taken = count(conn, &format!("SELECT count(*) FROM main.{b} b JOIN main.{t} t ON t.{ORD} = b.{ORD} WHERE {deleted}"))?;
         if taken > 0 {
-            problems.push(format!("rows were inserted where {taken} row(s) it deleted were"));
+            problems.push(format!("rows were inserted where {} it deleted {}", crate::words::counted(taken, "row"), crate::words::either(taken, "was", "were")));
         }
         if !problems.is_empty() {
             bail!(Conflict::values(format!("{what}: since then {}; nothing was changed", problems.join(", "))));
@@ -715,6 +731,9 @@ impl Workbook {
                 [],
             )? as u64);
         }
+        // Period locks: the rows it changed or brought back, as they are after it. A refusal
+        // takes the whole change back.
+        self.refuse_locked(&e.table, &format!("SELECT * FROM main.{t} WHERE {ID} IN (SELECT {ID} FROM main.{b})"))?;
         storage::touch_table(conn, &e.table)?;
         // What the undone change wrote has no writer of record any more.
         crate::provenance::forget_revision(conn, &e.table, e.revision)?;

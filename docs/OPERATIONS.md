@@ -114,7 +114,7 @@ and the number of series is fixed. Every counter is present from the first scrap
 | `alephgrid_import_bytes_total` | counter | | bytes of files imported |
 | `alephgrid_upload_staged_bytes`, `alephgrid_upload_budget_bytes` | gauge | | staged uploads and their budget |
 | `alephgrid_memory_budget_bytes`, `alephgrid_memory_reserved_bytes` | gauge | | `--memory-budget` and what open workbooks reserve of it |
-| `alephgrid_threads_budget`, `alephgrid_threads_reserved` | gauge | | the same for engine threads |
+| `alephgrid_threads_budget`, `alephgrid_threads_reserved` | gauge | | the same for engine threads. Reserved passes the budget when more workbooks are open than there are threads: each has one at the least |
 | `alephgrid_disk_reserve_state` | gauge | `state`: held, released, off | one of them is 1 |
 | `alephgrid_disk_reserve_releases_total` | counter | | times the reserve was given back because the disk filled up (the reserve comes back by itself once there is room, so the state alone can miss a short episode) |
 | `alephgrid_disk_reserve_bytes`, `alephgrid_disk_free_bytes` | gauge | | reserve size, free disk at the data directory |
@@ -139,7 +139,7 @@ Suggested Prometheus rules; tune thresholds to your workload.
 | DiskReserveReleased | `alephgrid_disk_reserve_state{state="released"} == 1 or increase(alephgrid_disk_reserve_releases_total[15m]) > 0` | 0m | the disk filled up; follow [Disk is full](#disk-is-full) |
 | DiskLow | `alephgrid_disk_free_bytes < 5 * 1024^3` | 10m | under 5 GiB free; imports and backups will start failing |
 | AllocationStartFailures | `sum(increase(alephgrid_allocation_start_failures_total{reason=~"startup_failed\|owned_elsewhere\|incompatible"}[15m])) > 0` | 0m | a workbook could not be opened; see [stuck allocation](#a-workbook-will-not-open-or-its-compute-allocation-is-stuck) |
-| CapacityRefusals | `sum(increase(alephgrid_allocation_start_failures_total{reason="capacity"}[15m])) > 3` | 0m | starts refused after waiting in line: raise `--memory-budget` or lower `--idle-timeout` |
+| CapacityRefusals | `sum(increase(alephgrid_allocation_start_failures_total{reason="capacity"}[15m])) > 3` | 0m | starts refused after waiting in line: raise `--memory-budget`, or lower `--min-workbook-memory` or `--make-room-after` ([How many workbooks can be open](#how-many-workbooks-can-be-open)) |
 | StartQueue | `alephgrid_allocations_queued > 0` | 5m | starts keep waiting for capacity |
 | JobWaitP95 | `histogram_quantile(0.95, sum by (le, class) (rate(alephgrid_job_wait_seconds_bucket[10m]))) > 5` | 10m | jobs wait over 5 s for their workbook's queue (interactive ones should wait well under 1 s) |
 | JobsRejectedOrTimedOut | `sum(increase(alephgrid_jobs_total{outcome=~"rejected\|deadline_exceeded"}[15m])) > 5` | 0m | overloaded workbooks or too-short timeouts |
@@ -180,9 +180,9 @@ Two ways for a server you run yourself: the install script (a service on the hos
 checks its SHA-256, installs the binary and runs it as a service:
 
 ```bash
-sh tools/install.sh --version 0.5.1                      # Linux: accounts on 127.0.0.1:7878
-sh tools/install.sh --version 0.5.1 --host 0.0.0.0 --public-url https://grid.example.com
-sh tools/install.sh --version 0.5.1 --dry-run            # print every step, change nothing
+sh tools/install.sh --version 0.6.0                      # Linux: accounts on 127.0.0.1:7878
+sh tools/install.sh --version 0.6.0 --host 0.0.0.0 --public-url https://grid.example.com
+sh tools/install.sh --version 0.6.0 --dry-run            # print every step, change nothing
 ```
 
 - **Linux** (systemd): the system user `alephgrid`, data in `/var/lib/alephgrid`, backups in
@@ -217,8 +217,8 @@ as [tools/release/package.sh](../tools/release/package.sh) writes them:
 
 ```bash
 cargo build --release -p alephgrid-server
-tools/release/package.sh 0.5.1 aarch64-apple-darwin target/release/alephgrid dist
-sh tools/install.sh --version 0.5.1 --archive dist/alephgrid-0.5.1-aarch64-apple-darwin.tar.gz
+tools/release/package.sh 0.6.0 aarch64-apple-darwin target/release/alephgrid dist
+sh tools/install.sh --version 0.6.0 --archive dist/alephgrid-0.6.0-aarch64-apple-darwin.tar.gz
 ```
 
 To remove it: Linux `sudo systemctl disable --now alephgrid` and delete the unit, the env file
@@ -375,6 +375,16 @@ On the same host or a clean one:
 `tests/backup.rs` runs this procedure with the binary (accounts, a member, a service token, a
 table and a sheet; back up elsewhere, lose the original, restore into an empty directory, sign
 in and read everything back).
+
+## The time zone of TODAY and NOW
+
+`TODAY()` and `NOW()` are worked out on the server, in one time zone for all its workbooks:
+
+- `--auth local` on your own computer: the zone of the computer. It is read when the server starts.
+- Any other server: UTC. `--time-zone Asia/Kolkata` (or `ALEPHGRID_TIME_ZONE`) sets another one.
+
+The zone is not kept with a workbook. A workbook that moves to another server says the date there. SQL and
+table formulas do not use this zone.
 
 ## Upgrades
 
@@ -714,9 +724,10 @@ Network: private, loopback and link-local addresses are refused unless the serve
 network, and for `sslmode disable`). For a database in a private network, prefer giving the
 server that flag together with egress rules that let it reach only that database.
 
-Egress rules are worth having without the flag too. For S3, Iceberg, Lance and Flight SQL the
-reading process looks a host name up again after the server checked it, so a name that changes its
-address in between is not caught. A firewall that keeps the server away from private and metadata
+Egress rules are worth having without the flag too. For Flight SQL the reading process looks a
+host name up again after the server checked it, so a name that changes its address in between is
+not caught. (S3, Iceberg and Lance reads go through a proxy inside the server that checks the
+address it connects to.) A firewall that keeps the server away from private and metadata
 addresses closes that. One person can try at most ten connections a minute.
 
 The server's own AWS identity: with accounts on, a connection cannot use it (`credential_chain`,
@@ -819,7 +830,44 @@ and BigQuery) needs it too: it is the issuer the source trusts.
   database; it does not spread one workbook over servers.
 - Memory and threads follow `--memory-limit` and `--threads`. Beyond memory, DuckDB spills to
   temporary files on disk.
+- `--temp-budget` (64 GiB by default) bounds those files. Half of it is for uploads; the open
+  workbooks share the other half. Exporting or sorting a very large table can need more: an export of
+  1 billion rows ran out of the default 32 GiB. The message then says so. Start the server with a
+  larger `--temp-budget`, if the disk has the room, or export fewer rows.
+- Memory limits how many workbooks are open at once, not threads. See
+  [How many workbooks can be open](#how-many-workbooks-can-be-open).
 - Sheet grids hold up to Excel's size (1,048,576 × 16,384). Tables are bounded by disk.
+
+### How many workbooks can be open
+
+At most `--memory-budget` divided by `--min-workbook-memory`: 12 on a machine with 4 GiB and the
+default settings, 25 with 8 GiB. The number of processor cores does not matter. Workbooks with a
+fixed profile take their memory out of the budget first.
+
+When the server is full and somebody opens another workbook:
+
+1. A workbook that nobody has open is closed.
+2. If there is none, one that is open but was not used for `--make-room-after` (30 seconds) is
+   closed. Its pages say that it is paused. It opens again when somebody uses it.
+3. If all were used in that time, the new one waits in line for up to `--start-queue-timeout`.
+   Then it is refused.
+
+Closing loses nothing: every change is saved first. Dedicated profiles are never closed this way.
+
+For small workbooks, `--min-workbook-memory 128MiB` lets twice as many be open. Each then has less
+memory for large sorts and queries, which use the disk instead and take longer.
+
+What keeps one space from taking the server from the others:
+
+- A space can close another space's open workbook only while that space has at least as many open
+  as itself.
+- Each workbook runs at most one change and two reads at once.
+- `--space-open-workbooks`, `--space-compute-memory` and `--space-jobs` set firm limits for a
+  space. They have no default. Set them when spaces do not trust each other.
+
+Processor time is not reserved. A workbook that shares the threads has at least one, so with more
+open workbooks than cores, many busy ones slow each other down. Give a workbook that must stay fast
+a fixed profile, and watch `alephgrid_jobs_running`.
 
 ## Benchmarks
 

@@ -335,6 +335,24 @@ impl StepDiffs {
         out
     }
 
+    /// The sheets whose columns or rows (`true`) got a new size, or were hidden or shown.
+    pub fn sizes(&self) -> Vec<(u32, bool)> {
+        let mut out = Vec::new();
+        self.walk(|diff, ids| {
+            let (sheet, rows) = match diff {
+                Diff::SetRowHeight { sheet, .. } | Diff::SetRowHidden { sheet, .. } => (sheet, true),
+                Diff::SetColumnWidth { sheet, .. } | Diff::SetColumnHidden { sheet, .. } => (sheet, false),
+                _ => return,
+            };
+            if let Some(sheet) = ids.get(*sheet as usize) {
+                if !out.contains(&(*sheet, rows)) {
+                    out.push((*sheet, rows));
+                }
+            }
+        });
+        out
+    }
+
     /// The cells the step wrote, with whether it set their content (or only their format).
     pub fn cells(&self) -> Vec<(StepCell, bool)> {
         let mut out: BTreeMap<StepCell, bool> = BTreeMap::new();
@@ -492,7 +510,7 @@ impl<'a> UserModel<'a> {
                     None | Some(Cell::EmptyCell { .. }) => String::new(),
                     // What a formula beside it put there is not the cell's own content.
                     Some(Cell::SpillCell { .. }) => String::new(),
-                    Some(_) => same(self.get_cell_content(sheet, cell.row, cell.column).unwrap_or_default()),
+                    Some(_) => same(self.model.cell_content(sheet, cell.row, cell.column, crate::model::DateText::Shown).unwrap_or_default()),
                 };
                 fnv(&[&style.to_le_bytes(), text.as_bytes()])
             })

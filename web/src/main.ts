@@ -6,13 +6,15 @@ import "./shell/shell.css";
 import "./shell/getdata.css";
 import "./shell/home.css";
 import "./shell/agent.css";
+import "./print/print.css";
+import "./viewoptions.css";
 import "./theme";
 import { accountButton, invitePage, isOrgAdmin, isUnauthenticated, libraryDialog, loginPage, loginUrl, membersDialog, setupPage, tokensDialog, usageDialog } from "./account";
 import { api, isRuntimeFailure, localSecret, redeemLaunch, seg, type Me, type SpaceListing } from "./api";
 import { importFile } from "./shell/getdata";
-import { bytes, formatCompact, formatCount, shortDay, shortStamp } from "./format";
+import { bytes, counted, formatCompact, shortDay, shortStamp } from "./format";
 import type { WorkbookListing } from "./types";
-import { confirmDialog, el, formDialog, refusal, showMenu, toast, toastError, type MenuItem } from "./ui";
+import { confirmDialog, el, formDialog, refusal, showMenu, toast, toastError, toastRoom, type MenuItem } from "./ui";
 import { WorkbookScreen } from "./workbook";
 import { isNotFound, showNotFound, waitForCompute } from "./compute";
 import { brandMark, icon, type IconName } from "./icons";
@@ -20,19 +22,21 @@ import { themeButton } from "./theme";
 import { agentsDialog } from "./agents";
 import { lakeDialog } from "./lake";
 import { approvalRequestPage, integrationsDialog } from "./integrations";
-import { changesetApi } from "./changesets";
+import { changesetApi, mentionApi } from "./changesets";
 import { inboxPage, reviewPage } from "./review";
 import { consentPage } from "./consent";
 import { adminDialog } from "./admin";
 import { spaceSettingsDialog } from "./share";
 import { canAudit, readOnly } from "./roles";
+import { byLink, openLink } from "./sharelinks";
+import { templatesDialog } from "./templates";
 import { assuranceDialog, evidenceDialog } from "./evidence";
 import { startTour, tour } from "./tour";
 import { selectBox, type Select } from "./shell/dropdown";
 import { defineTour } from "./toursteps";
 import { applyFeatures, features } from "./features";
 import { localHome } from "./localhome";
-import { dropUnused, keepWorkbook, sweepUnused, unusedWorkbook } from "./newworkbook";
+import { dropUnused, keepWorkbook, sweepUnused, untitledName, unusedWorkbook } from "./newworkbook";
 import { SAMPLE_ABOUT, SAMPLE_LABEL, SAMPLE_NAME, SAMPLE_ROWS } from "./sample";
 import { store, stored } from "./storage";
 
@@ -41,11 +45,19 @@ let current: WorkbookScreen | null = null;
 
 /** U.02: leaving a workbook with changes the server has not acknowledged asks first; they
  *  are kept and resent while the workbook stays open, and would be lost by leaving. */
-async function mayLeave(): Promise<boolean> {
+function mayLeave(): Promise<boolean> {
+  const screen = current;
+  return screen ? screen.goingAway(() => leaveNow(screen)) : Promise.resolve(true);
+}
+
+async function leaveNow(screen: WorkbookScreen): Promise<boolean> {
+  if (!await screen.leave()) return false;
   // What is on its way over an open connection lands in a moment (a new workbook's first sheet,
   // which nobody typed, among it): only what stays behind is worth a question.
-  for (let i = 0; i < 20 && current?.saving(); i++) await new Promise((r) => setTimeout(r, 50));
-  if (!current?.hasUnsaved()) return true;
+  for (let i = 0; i < 20 && screen.saving(); i++) await new Promise((r) => setTimeout(r, 50));
+  // The answer may have been a refusal: then there is something to correct.
+  if (!(await screen.leave(0) && await screen.givesUp())) return false;
+  if (!screen.hasUnsaved()) return true;
   return confirmDialog("Leave with unsaved changes?",
     "Some changes have not reached the server yet. Stay and they are sent when the connection is back; leave and they are lost.", "Leave anyway");
 }
@@ -60,7 +72,7 @@ function navigate(path: string): void {
 
 let shownPath = location.pathname + location.search;
 window.addEventListener("popstate", () => {
-  if (current?.hasUnsaved()) {
+  if (current?.hasUnsaved() || current?.typed()) {
     // Stay on the workbook (put its address back), then ask.
     const target = location.pathname + location.search;
     history.pushState(null, "", shownPath);
@@ -70,7 +82,8 @@ window.addEventListener("popstate", () => {
   route();
 });
 window.addEventListener("beforeunload", (e) => {
-  if (current?.hasUnsaved()) { e.preventDefault(); e.returnValue = ""; }
+  // So does what is typed and not sent yet, or was refused: another page has no place for it.
+  if (current?.hasUnsaved() || current?.typed()) { e.preventDefault(); e.returnValue = ""; }
 });
 
 let config: Awaited<ReturnType<typeof api.config>> | null = null;
@@ -142,12 +155,15 @@ async function show(): Promise<void> {
       // Pages that work without signing in.
       if (appPath() === "/setup") return setupPage(app, (p) => { config = null; navigate(p); });
       if (config.setup_required) return navigate("/setup");
+      if (appPath() === "/share") return await openLink(app, navigate);
       if (appPath() === "/login") return loginPage(app, config, navigate);
       if (appPath() === "/invite") return await invitePage(app, config, navigate);
     }
     if (appPath() === "/oauth/consent") return await consentPage(app, new URLSearchParams(location.search).get("request") ?? "");
     // A page of a hidden feature, or of none, is the home screen, not an error.
-    if (!m && appPath() !== "/" && !(features().review && /^\/(review|approve)(\/|$)/.test(appPath()))) {
+    // Comments that name somebody reach them on every server with accounts; the rest of Review is the group's.
+    const mentions = features().accounts && appPath() === "/review" && new URLSearchParams(location.search).get("show") === "mentions";
+    if (!m && !mentions && appPath() !== "/" && !(features().review && /^\/(review|approve)(\/|$)/.test(appPath()))) {
       history.replaceState(null, "", "/");
       shownPath = location.pathname;
     }
@@ -191,12 +207,13 @@ async function show(): Promise<void> {
 async function showWorkbook(id: string): Promise<void> {
   // Opening starts its compute; while that takes a moment the page says what it waits for.
   const here = location.pathname;
-  const ready = await waitForCompute(id, app, () => navigate(homeUrl()), () => location.pathname === here);
+  // The holder of a link may ask for the workbook only.
+  const ready = byLink(id) || await waitForCompute(id, app, () => navigate(homeUrl()), () => location.pathname === here);
   if (!ready || location.pathname !== here) return;
   const { workbook, role } = await api.get(id);
   // The person may have gone back while the workbook loaded: never draw it over another page.
   if (location.pathname !== here) return;
-  document.title = `${workbook.name} · Alephgrid`;
+  document.title = `${workbook.name}${workbook.kept?.version_of ? " (saved version)" : ""} · Alephgrid`;
   const screen = new WorkbookScreen(workbook, () => navigate(homeUrl()), role);
   current = screen;
   app.replaceChildren(screen.root);
@@ -276,8 +293,8 @@ function describeContents(w: WorkbookListing): string {
   const s = w.summary;
   if (!s || (!s.tables && !s.sheets)) return "Empty";
   const parts: string[] = [];
-  if (s.tables) parts.push(`${s.tables} table${s.tables === 1 ? "" : "s"}`);
-  if (s.sheets) parts.push(`${s.sheets} sheet${s.sheets === 1 ? "" : "s"}`);
+  if (s.tables) parts.push(counted(s.tables, "table"));
+  if (s.sheets) parts.push(counted(s.sheets, "sheet"));
   if (s.rows) parts.push(`${formatCompact(s.rows)} rows`);
   return parts.join(" · ");
 }
@@ -417,7 +434,7 @@ function renderHome(): void {
 
   const spaceItems = home.spaces.map((sp) => {
     const item = navItem(sp.id, sp.name, "folder");
-    if (readOnly(sp.role)) item.querySelector(".nav-label")?.append(el("span", { class: "role-tag" }, sp.role === "auditor" ? "auditor" : "view only"));
+    if (readOnly(sp.role)) item.querySelector(".nav-label")?.append(el("span", { class: "role-tag" }, sp.role === "auditor" || sp.role === "commenter" ? sp.role : "view only"));
     item.addEventListener("contextmenu", (e) => { e.preventDefault(); spaceMenu(sp, e.clientX, e.clientY); });
     item.append(el("span", { class: "nav-more", role: "button", tabindex: "0", "aria-label": `${sp.name} options`, title: "Options",
       onclick: (e: MouseEvent) => { e.stopPropagation(); spaceMenu(sp, e.clientX, e.clientY); } }, icon("more", 16)));
@@ -426,7 +443,8 @@ function renderHome(): void {
 
   const sidebar = el("aside", { class: "sidebar" },
     el("div", { class: "brand big" }, brandMark(26), el("span", { class: "wordmark" }, "alephgrid")),
-    features().review && home.me && (home.me.kind === "user" || home.me.kind === "local") ? el("nav", { class: "nav nav-review", "aria-label": "Review" }, reviewButton()) : null,
+    features().review && home.me && (home.me.kind === "user" || home.me.kind === "local") ? el("nav", { class: "nav nav-review", "aria-label": "Review" }, reviewButton())
+      : features().accounts && home.me?.kind === "user" ? el("nav", { class: "nav nav-review", "aria-label": "Mentions" }, mentionsButton()) : null,
     el("nav", { class: "nav", "aria-label": "Library" },
       navItem("all", "All workbooks", "home"),
       navItem("recent", "Recent", "clock"),
@@ -553,8 +571,9 @@ function renderHome(): void {
   const actions = home.scope === "trash"
     ? [el("button", { class: "btn btn-danger", disabled: !home.trash.length, title: home.trash.length ? false : "The trash is empty", onclick: emptyTrash }, "Empty trash")]
     : writableSpaces().length
-      ? [el("button", { class: "btn", onclick: () => fileInput.click() }, icon("upload"), "Open file"),
-        el("button", { class: "btn btn-primary", onclick: newWorkbook }, icon("plus"), "New workbook")]
+      ? [el("button", { class: "btn btn-primary", onclick: newWorkbook }, icon("plus"), "New workbook"),
+        el("button", { class: "btn", onclick: () => fileInput.click() }, icon("upload"), "Open file"),
+        el("button", { class: "btn", onclick: () => templatesDialog((id) => navigate(`/w/${seg(id)}`), targetSpace()) }, "From template…")]
       : [];
 
   const startPanel = el("section", { class: "home-start", "aria-label": "Get started", hidden: true });
@@ -606,8 +625,9 @@ function setScope(scope: Scope): void {
 async function newWorkbook(): Promise<void> {
   const spaces = writableSpaces();
   let created = "";
+  const name = await untitledName();
   const v = await formDialog("New workbook", [
-    { name: "name", label: "Name", value: "Untitled workbook" },
+    { name: "name", label: "Name", value: name },
     ...(spaces.length > 1 ? [{ name: "space", label: "Space", type: "select" as const, value: targetSpace() ?? spaces[0].id,
       options: spaces.map((s) => ({ value: s.id, label: s.name })) }] : []),
   ], "Create",
@@ -642,7 +662,7 @@ function spaceMenu(sp: SpaceListing, x: number, y: number): void {
         (x) => refusal(() => api.renameSpace(sp.id, x.name)));
       if (v) await reloadHome();
     } },
-    { label: "New workbook here", disabled: readOnly(sp.role) && "Viewers and auditors cannot add workbooks", action: async () => navigate(`/w/${seg((await api.create("Untitled workbook", sp.id)).id)}?start=sheet`) },
+    { label: "New workbook here", disabled: readOnly(sp.role) && "Viewers and auditors cannot add workbooks", action: async () => navigate(`/w/${seg((await api.create(await untitledName(), sp.id)).id)}?start=sheet`) },
     { label: "Library…", action: () => libraryDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name, role: w.role ?? undefined })),
       home.me ?? { kind: "local", instance_admin: true, orgs: [] }) },
   ];
@@ -754,8 +774,8 @@ async function openFile(file: File): Promise<void> {
   }
   keepWorkbook(id);
   toast(result.kind === "table"
-    ? `${formatCount(result.table.row_count)} rows imported`
-    : `${result.sheets.length} sheet(s) imported`, "success");
+    ? `${counted(result.table.row_count, "row")} imported`
+    : `${counted(result.sheets.length, "sheet")} imported`, "success");
   navigate(`/w/${seg(id)}`);
 }
 
@@ -802,7 +822,7 @@ async function fillStartPanel(panel: HTMLElement, pickFile: () => void): Promise
         : "A space owner connects agents. Ask one to connect yours.",
         space && (!connected || touring) ? el("button", { class: "btn btn-small", type: "button", "data-tour": "agents",
           onclick: () => agentsDialog(space, home.workbooks.filter((w) => w.space === space.id).map((w) => ({ id: w.id, name: w.name }))) }, "Agent connections…") : null),
-      step(3, false, "Review its first change", "Each change an agent proposes waits in Review as a redline. Signing it off applies it and records a receipt; until then nothing is written.",
+      step(3, false, "Review its first change", "Larger changes wait in Review. Approve one to apply it, or reject it.",
         el("button", { class: "btn btn-small", type: "button", onclick: () => navigate("/review") }, "Open review"))));
   panel.hidden = false;
 }
@@ -812,14 +832,28 @@ async function createDemo(): Promise<void> {
   navigate(`/w/${seg(wb.id)}?demo=${SAMPLE_ROWS}&summary`);
 }
 
+toastRoom();
 route();
+
+/** The comments that name this person, with the count of those not looked at: where Review is not shown. */
+function mentionsButton(): HTMLElement {
+  const count = el("span", { class: "count-pill", hidden: true }), href = "/review?show=mentions";
+  mentionApi.list().then((mentions) => {
+    const unseen = mentions.filter((m) => !m.seen).length;
+    count.textContent = String(unseen);
+    count.hidden = !unseen;
+  }).catch(() => {});
+  return el("a", { class: "nav-item", href, onclick: (e: MouseEvent) => { e.preventDefault(); navigate(href); } },
+    el("span", { class: "nav-icon" }, icon("comment")), el("span", { class: "nav-label" }, "Mentions"), count);
+}
 
 /** The way into review, first in the sidebar: always there, with the count of changes waiting. */
 function reviewButton(): HTMLElement {
   const count = el("span", { class: "count-pill", hidden: true });
   const btn = el("a", { class: "nav-item review-btn", href: "/review", "data-tour": "review", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/review"); } },
     el("span", { class: "nav-icon" }, icon("review")), el("span", { class: "nav-label" }, "Review"), count);
-  changesetApi.inbox().then((items) => {
+  Promise.all([changesetApi.inbox(), mentionApi.list().catch(() => [])]).then(([changes, mentions]) => {
+    const items = [...changes, ...mentions.filter((m) => !m.seen)];
     if (!items.length) return;
     count.textContent = String(items.length);
     count.hidden = false;

@@ -71,6 +71,8 @@ test("keyboard focus is visible and Tab can leave the grid", async ({ page }) =>
   await expect(page.locator(".status-dot.status-open")).toBeVisible();
   // Reach the grid with the keyboard from the formula bar.
   await expect(page.getByRole("grid", { name: "Sheet people" })).toHaveAttribute("aria-colcount", "26");
+  // Before the bar has the text of the cell, a Tab in it ends the wait for that.
+  await expect(page.locator(".formula-input")).not.toHaveValue("");
   await page.locator(".formula-input").focus();
   const grid = page.locator(".grid-host");
   // The selection is where the focus shows (DESIGN.md): two pixels of the focus colour, grey while
@@ -84,9 +86,11 @@ test("keyboard focus is visible and Tab can leave the grid", async ({ page }) =>
     for (let i = 0; i < d.length; i += 4) if (d[i] === r && d[i + 1] === gr && d[i + 2] === b) n++;
     return n;
   });
-  // The Table's source stands between them.
+  // The Table's source, and the button that opens the formula bar to more lines, stand between them.
   await page.keyboard.press("Tab");
   await expect(page.getByRole("group", { name: "Source of this table" }).getByRole("button")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Show more lines of the formula bar" })).toBeFocused();
   await page.waitForTimeout(100);
   const without = await painted();
   await page.keyboard.press("Tab");

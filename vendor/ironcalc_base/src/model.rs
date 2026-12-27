@@ -27,7 +27,10 @@ use crate::{
         utils::{self, is_valid_column_number, is_valid_identifier, is_valid_row},
     },
     formatter::{
-        format::{format_number, parse_formatted_number},
+        format::{
+            day_first_date, format_number, is_day_first_date_format, iso_date_text, parse_date,
+            parse_formatted_number, shows_a_day, three_parts, typed_text_gives,
+        },
         lexer::is_likely_date_number_format,
     },
     implicit_intersection::implicit_intersection,
@@ -69,6 +72,15 @@ pub fn get_milliseconds_since_epoch() -> i64 {
 pub fn get_milliseconds_since_epoch() -> i64 {
     use js_sys::Date;
     Date::now() as i64
+}
+
+/// How [`Model::cell_content`] writes the number of a cell that is shown as a date
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum DateText {
+    /// As the cell shows it
+    Shown,
+    /// As the cell shows it, if the same cell reads that back; `yyyy-mm-dd` if not
+    Typed,
 }
 
 // The structure of a cell.
@@ -233,10 +245,17 @@ pub struct Model<'a> {
     pub(crate) shared_formula_lookup: Vec<SharedFormulaLookup>,
     /// Functions evaluated by the host (Alephgrid patch 2, see `external.rs`).
     pub(crate) external: Option<crate::external::ExternalHook>,
+    /// The host's pivots, for `GETPIVOTDATA` (Alephgrid patch 6, see `functions/extra/pivot.rs`).
+    pub(crate) pivots: Option<crate::functions::PivotHook>,
+    /// Cells whose formulas `FORMULATEXT` does not tell (Alephgrid patch, see `hidden_formulas.rs`).
+    pub(crate) hidden_formulas: Vec<crate::hidden_formulas::HiddenFormulas>,
     /// Columns the host keeps elsewhere, `(sheet id, first, last)` from 1: their cells are
     /// empty here, so a reference that `INDIRECT` or `OFFSET` works out may not read them
     /// (Alephgrid patch).
     pub(crate) guarded_columns: Vec<(u32, i32, i32)>,
+    /// The highest id a sheet had that may be gone: new sheets get higher ones. Not saved: the
+    /// host keeps it (Alephgrid patch, see `sheet_ids.rs`).
+    pub(crate) sheet_ids_used: u32,
     /// Set while only the place of a reference is asked for (`ROW`, `COLUMNS`, …).
     pub(crate) place_only: bool,
 }
@@ -845,6 +864,13 @@ impl<'a> Model<'a> {
                     row: row1,
                     column: column1,
                 })
+            }
+            WrongReferenceKind { .. } | WrongRangeKind { .. } if crate::spans::span_of(node).is_some() => {
+                CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Cells of several sheets can only be read by a function such as SUM".to_string(),
+                )
             }
             WrongReferenceKind { .. } => {
                 CalcResult::new_error(Error::REF, cell, "Wrong reference".to_string())
@@ -2070,7 +2096,10 @@ impl<'a> Model<'a> {
             parsed_formulas,
             shared_formula_lookup: Vec::new(),
             external: None,
+            pivots: None,
+            hidden_formulas: Vec::new(),
             guarded_columns: Vec::new(),
+            sheet_ids_used: 0,
             place_only: false,
             shared_strings,
             parsed_defined_names: HashMap::new(),
@@ -2789,6 +2818,24 @@ impl<'a> Model<'a> {
                     currencies.push(currency);
                 }
 
+                // In a cell whose date format has the day before the month, so has the text
+                if three_parts(&value)
+                    && is_day_first_date_format(
+                        &self.workbook.styles.get_style(new_style_index)?.num_fmt,
+                    )
+                {
+                    if let Some(v) = day_first_date(&value, self.locale) {
+                        let worksheet = self.workbook.worksheet_mut(sheet)?;
+                        worksheet.set_cell_with_number(row, column, v, new_style_index)?;
+                        return Ok(());
+                    }
+                    // Month first it would be a date. Here it is none, and stays text
+                    if parse_date(&value, self.locale).is_ok() {
+                        self.set_cell_with_string(sheet, row, column, &value, new_style_index)?;
+                        return Ok(());
+                    }
+                }
+
                 //  We try to parse as number
                 if let Ok((v, number_format)) =
                     parse_formatted_number(&value, &currencies, self.locale)
@@ -3287,11 +3334,86 @@ impl<'a> Model<'a> {
     /// Returns an error if there is no worksheet
     /// If the cell has quote prefix style it adds a ' at the beginning of the value
     /// If the cell is date formatted it tries to format it as date
+    ///
+    /// Entered again in the same cell, the text gives the same date, to the second: a date is
+    /// `yyyy-mm-dd`, with its time, when what the cell shows would not be read back.
     pub fn get_localized_cell_content(
         &self,
         sheet: u32,
         row: i32,
         column: i32,
+    ) -> Result<String, String> {
+        self.cell_content(sheet, row, column, DateText::Typed)
+    }
+
+    /// What a cell holds, to be entered in another one, and whether it is text, which must stay
+    /// text however it reads there. A number is the number itself: the formats of the two cells
+    /// may show and read a date differently.
+    pub fn get_cell_content_to_carry(
+        &self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+    ) -> Result<(String, bool), String> {
+        let content = self.get_localized_cell_content(sheet, row, column)?;
+        let cell = self.workbook.worksheet(sheet)?.cell(row, column);
+        Ok(match cell.as_deref() {
+            Some(
+                Cell::NumberCell { v, .. }
+                | Cell::SpillCell {
+                    v: SpillValue::Number(v),
+                    ..
+                },
+            ) => {
+                (format!("{v}").replace('.', &self.locale.numbers.symbols.decimal), false)
+            }
+            Some(
+                cell @ (Cell::SharedString { .. }
+                | Cell::SpillCell {
+                    v: SpillValue::Text(_),
+                    ..
+                }),
+            ) => {
+                let quoted = self.workbook.styles.style_is_quote_prefix(cell.get_style());
+                // Else the first quote mark would be taken for the mark of a text
+                let own_mark = !quoted && content.starts_with('\'');
+                (if own_mark { format!("'{content}") } else { content }, true)
+            }
+            _ => (content, false),
+        })
+    }
+
+    /// [`Model::get_cell_content_to_carry`] with text marked as such by a quote mark, for a cell
+    /// that gets its style afterwards: the mark is part of the style.
+    pub(crate) fn marked_content(
+        &self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+    ) -> Result<String, String> {
+        let (content, text) = self.get_cell_content_to_carry(sheet, row, column)?;
+        let mark = text && !content.starts_with('\'');
+        Ok(if mark { format!("'{content}") } else { content })
+    }
+
+    /// Puts a cell without a formula in another place, as it is
+    pub(crate) fn place_cell(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        cell: Cell,
+    ) -> Result<(), String> {
+        self.prepare_cell_for_user_input(sheet, row, column)?;
+        self.workbook.worksheet_mut(sheet)?.update_cell(row, column, cell)
+    }
+
+    pub(crate) fn cell_content(
+        &self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        dates: DateText,
     ) -> Result<String, String> {
         let worksheet = self.workbook.worksheet(sheet)?;
         let cell = match worksheet.cell(row, column) {
@@ -3329,6 +3451,18 @@ impl<'a> Model<'a> {
                         let value = cell.value(&self.workbook.shared_strings, self.language);
                         if let CellValue::Number(n) = value {
                             let formatted = format_number(n, &style.num_fmt, self.locale);
+                            if dates == DateText::Typed && shows_a_day(&style.num_fmt) {
+                                let day_first = is_day_first_date_format(&style.num_fmt);
+                                if !typed_text_gives(&formatted.text, n, day_first, self.locale) {
+                                    return Ok(iso_date_text(n).unwrap_or_else(|| {
+                                        cell.get_localized_text(
+                                            &self.workbook.shared_strings,
+                                            self.locale,
+                                            self.language,
+                                        )
+                                    }));
+                                }
+                            }
                             if formatted.error.is_none() {
                                 return Ok(formatted.text);
                             }

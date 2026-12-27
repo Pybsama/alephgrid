@@ -47,6 +47,8 @@ thiserror.workspace = true
 duckdb.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = "0.10"
+# The computer's own time zone, for TODAY() and NOW() in local mode. It reads it from the system.
+iana-time-zone = "0.1.65"
 # Tables read through an ADBC driver the operator names (governance/adbc.rs): the interface and
 # the loader of native drivers.
 adbc_core = "0.25"
@@ -77,6 +79,7 @@ security-framework = "3"
 
 [dev-dependencies]
 base64 = "0.22"
+flate2 = "1"
 libc = "0.2"
 jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "rust_crypto"] }
 tempfile = "3"

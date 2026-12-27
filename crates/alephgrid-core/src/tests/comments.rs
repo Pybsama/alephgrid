@@ -70,6 +70,24 @@ fn sheet_validation_refuses_bad_inputs() {
     assert!(t.wb.set_sheet_rules(0, bad).is_err());
 }
 
+/// #117: a rule reads a date as the cell will: day first in a day-first date format.
+#[test]
+fn sheet_validation_reads_dates_as_the_cell_does() {
+    use crate::sheets::{CellArea, StylePatch};
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| {
+        s.create("S")?;
+        s.set_style(0, CellArea { row: 0, column: 0, rows: 1, columns: 1 }, &StylePatch { num_fmt: Some("d/m/yy".into()), ..Default::default() })
+    }).unwrap();
+    // January 2027 only.
+    let area = CellArea { row: 0, column: 0, rows: 2, columns: 1 };
+    let rule = serde_json::from_value(serde_json::json!({ "area": area, "kind": "date", "min": 46388, "max": 46418 })).unwrap();
+    t.wb.set_sheet_rules(0, crate::sheetrules::SheetRules { colors: vec![], validations: vec![rule] }).unwrap();
+    let ok = |row, text: &str| t.wb.check_sheet_inputs(0, &[sheet_input(row, 0, text)]).is_ok();
+    assert!(ok(0, "4/1/27") && ok(0, "31/1/27") && !ok(0, "1/4/27") && !ok(0, "1/13/27"), "day first");
+    assert!(!ok(1, "4/1/27") && ok(1, "1/4/27") && ok(1, "1/13/27"), "month first");
+}
+
 /// S.11: adding a comment is a change in the workbook's history.
 #[test]
 fn comments_are_in_the_history() {
@@ -91,16 +109,16 @@ fn sheet_charts_are_kept_and_noted_for_xlsx() {
     let chart = SheetChart {
         chart: "c1".into(), kind: "line".into(), title: "Sales".into(),
         data: CellArea { row: 0, column: 0, rows: 4, columns: 3 }, row: 6, column: 4, width: 420, height: 260,
-        options: None, source: None,
+        options: None, source: None, data_sheet: None, fill: None,
     };
     t.wb.set_sheet_charts(0, vec![chart.clone()]).unwrap();
     t.wb.with_sheets(|s| s.rename(0, "Renamed")).unwrap();
     t.reopen();
     assert_eq!(t.wb.sheet_charts(0).unwrap(), vec![chart.clone()]);
-    let notes = t.wb.reader().unwrap().xlsx_compatibility().unwrap();
-    assert!(notes.iter().any(|n| n.contains("sheet Renamed: 1 chart(s) are not in the file")), "{notes:?}");
+    let notes = export_said(&t.wb.reader().unwrap(), false);
+    assert!(!notes.iter().any(|n| n.contains("chart(s) are not in the file")), "the file has it: {notes:?}");
     let bad = |f: fn(&mut SheetChart)| { let mut c = chart.clone(); f(&mut c); c };
-    assert!(t.wb.set_sheet_charts(0, vec![bad(|c| c.kind = "radar".into())]).is_err());
+    assert!(t.wb.set_sheet_charts(0, vec![bad(|c| c.kind = "map".into())]).is_err());
     assert!(t.wb.set_sheet_charts(0, vec![bad(|c| c.data.columns = 1)]).is_err());
     assert!(t.wb.set_sheet_charts(0, vec![bad(|c| c.width = 10)]).is_err());
     assert!(t.wb.set_sheet_charts(0, vec![chart.clone(), chart.clone()]).is_err(), "ids are unique");
@@ -120,7 +138,7 @@ fn chart_options_and_sources_are_kept_checked_and_undone() {
         chart: "c1".into(), kind: "bar".into(), title: "Sales".into(),
         data: CellArea { row: 0, column: 0, rows: 2, columns: 2 }, row: 6, column: 4, width: 420, height: 260,
         options: Some(ChartOptions { subtitle: Some("by region".into()), min: Some(0.0), zero: Some(false), hidden: Some(vec![1]), ..Default::default() }),
-        source: Some(ChartSource { table: "sales".into(), groups: vec!["region".into()], measures: vec![measure], filters: vec![] }),
+        source: Some(ChartSource { table: "sales".into(), groups: vec!["region".into()], measures: vec![measure], filters: vec![] }), data_sheet: None, fill: None,
     };
     t.wb.set_sheet_charts(sheet, vec![chart.clone()]).unwrap();
     t.reopen();

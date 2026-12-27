@@ -147,7 +147,8 @@ impl<'a> UserModel<'a> {
             let mut text_row = Vec::new();
             for column in column_start..=column_end {
                 let text = self.get_formatted_cell_value(sheet, row, column)?;
-                let content = self.get_cell_content(sheet, row, column)?;
+                // The style is pasted after the content, so a number goes as it is, and text marked
+                let content = self.model.marked_content(sheet, row, column)?;
                 let style = self.model.get_style_for_cell(sheet, row, column)?;
                 let is_spill = matches!(
                     self.model.get_cell_structure(sheet, row, column)?,

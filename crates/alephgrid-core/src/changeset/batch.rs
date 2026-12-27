@@ -578,7 +578,7 @@ impl Workbook {
     }
 
     fn sheet_name(&self, index: u32) -> Result<String> {
-        Ok(self.sheets().info(index)?.name)
+        self.sheets().name_of(index)
     }
 
     /// The effect on a Table whose rows stay: a column came or went, or its view changed. Rules
@@ -757,6 +757,7 @@ impl Workbook {
                 base: None,
             })
             .collect();
+        let edits = self.typed_dates(&table, &self.columns(&table)?, &edits)?.into_owned();
         for e in edits.iter().take(SAMPLES) {
             let before: Option<String> = match e.record {
                 Some(id) if self.columns_of(&table)?.iter().any(|c| c.starts_with(&format!("{}: ", e.column))) => {

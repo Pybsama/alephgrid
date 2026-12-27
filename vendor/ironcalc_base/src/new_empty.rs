@@ -59,8 +59,10 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// An id no sheet has or had (Alephgrid patch): the id of a deleted sheet is not given
+    /// again, as the host keeps things by it.
     pub fn get_new_sheet_id(&self) -> u32 {
-        let mut index = 1;
+        let mut index = self.sheet_ids_used.max(1);
         let worksheets = &self.workbook.worksheets;
         for worksheet in worksheets {
             index = index.max(worksheet.sheet_id);
@@ -477,6 +479,7 @@ impl<'a> Model<'a> {
             for formula in &worksheet.shared_formulas {
                 let mut t = self.parser.parse(formula, cell_reference);
                 rename_sheet_in_node(&mut t, sheet_index, new_name);
+                crate::spans::rename_ends(&mut t, &old_name, new_name);
                 formulas.push(to_rc_format(&t));
             }
             worksheet.shared_formulas = formulas;
@@ -523,7 +526,8 @@ impl<'a> Model<'a> {
         if sheet_index >= sheet_count {
             return Err("Sheet index too large".to_string());
         };
-        self.workbook.worksheets.remove(sheet_index as usize);
+        let removed = self.workbook.worksheets.remove(sheet_index as usize);
+        self.sheet_ids_used = self.sheet_ids_used.max(removed.sheet_id);
         self.reset_parsed_structures();
         Ok(())
     }
@@ -657,7 +661,10 @@ impl<'a> Model<'a> {
             parsed_formulas,
             shared_formula_lookup: Vec::new(),
             external: None,
+            pivots: None,
+            hidden_formulas: Vec::new(),
             guarded_columns: Vec::new(),
+            sheet_ids_used: 0,
             place_only: false,
             parsed_defined_names: HashMap::new(),
             parser,

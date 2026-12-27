@@ -6,7 +6,7 @@
 // `data-sheets-value` / `data-sheets-numberformat` JSON attributes.
 
 import { expect, test, type Page } from "@playwright/test";
-import { Server, filterBy, type WsClient } from "./server";
+import { Server, filterBy, goToCell, type WsClient } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -125,6 +125,25 @@ test("a filtered range copies and pastes only the rows it shows (Mod+A, Mod+C)",
   ws.close();
 });
 
+test("dates copied together with a Table keep their day, their time and their format", async ({ page }) => {
+  await recordClipboard(page);
+  const wb = await server.createWorkbook("Dates beside"), ws = await server.connect(wb);
+  await ws.call("create_table_from_query", { name: "t", sql: "SELECT i AS n FROM range(2) r(i) ORDER BY i" });
+  await ws.call("sheet_set", { sheet: 0, inputs: [{ row: 1, column: 2, value: "2027-01-04" }, { row: 2, column: 2, value: "2027-01-04 15:30:20" }, { row: 1, column: 8, value: "=TEXT(G2,\"yyyy-mm-dd\")" }, { row: 2, column: 8, value: "=TEXT(G3,\"yyyy-mm-dd hh:mm:ss\")" }] });
+  await ws.call("sheet_style", { sheet: 0, area: { row: 1, column: 2, rows: 2, columns: 1 }, style: { num_fmt: "d/m/yy" } });
+  await page.goto(`${server.url}/w/${wb}`);
+  await goToCell(page, "A2:C3");
+  await page.keyboard.press("ControlOrMeta+c");
+  await expect.poll(() => copied(page)).toContain("4/1/27");
+  await goToCell(page, "E2");
+  await paste(page, await copied(page), await copiedHtml(page));
+  await expect.poll(async () => {
+    const { rows } = await ws.call("sheet_fetch", { sheet: 0, row_start: 1, row_count: 2, column_count: 9 });
+    return rows.map((r) => [r[6]?.[0], r[8]?.[0]]);
+  }).toEqual([["4/1/27", "2027-01-04"], ["4/1/27", "2027-01-04 15:30:20"]]);
+  ws.close();
+});
+
 test("a filtered table copies only the rows it shows", async ({ page }) => {
   await recordClipboard(page);
   const wb = await server.createWorkbook("Filtered table");
@@ -140,9 +159,12 @@ test("a filtered table copies only the rows it shows", async ({ page }) => {
 });
 
 // A filter is first seen through its event, and its own reply refreshes the sheet once more. The
-// selection made before either arrives belongs to the person: nothing may pull it back.
-for (const [when, eventsToo, first] of [["the rows are shown but the filter's reply is late", false, "A2:B3"], ["nothing of the filter has arrived yet", true, "A2:B5"]] as const) {
-  test(`a selection made while a filter runs stays: ${when}`, async ({ page }) => {
+// selection made before either arrives belongs to the person: nothing may pull it back. It is made in the
+// rows as they are then. One made with the pointer is for the rows that were seen: when others are there,
+// the cell that was pressed is selected and no more, and that is said. The next key is for that cell.
+for (const [when, eventsToo] of [["the rows are shown but the filter's reply is late", false], ["nothing of the filter has arrived yet", true]] as const) for (const how of ["pointer", "keys"]) {
+  const made = how === "keys" || !eventsToo;
+  test(`a selection made with the ${how} while a filter runs ${made ? "stays" : "goes to the pressed cell and not over other rows"}: ${when}`, async ({ page }) => {
     await recordClipboard(page);
     const wb = await server.createWorkbook("Late filter");
     await server.api(`/api/workbooks/${wb}/import?filename=people.csv`, { method: "POST", body: "name,amount\nAda,10\nLinus,-3\nGrace,7\nKen,-1\n" });
@@ -167,15 +189,31 @@ for (const [when, eventsToo, first] of [["the rows are shown but the filter's re
     if (!eventsToo) await expect(page.locator(".footer")).toContainText("2 of 4 rows");
     await expect.poll(() => late.length).toBeGreaterThan(0);
     await page.locator(".grid-host").focus();
-    await page.keyboard.press("ControlOrMeta+a");
-    await expect(page.locator(".cell-ref")).toHaveText(first);
+    if (how === "keys") await page.keyboard.press("ControlOrMeta+a");
+    else {
+      const b = (await page.locator(".grid-host").boundingBox())!;
+      // From the row that moves up to the one that stays.
+      await page.mouse.move(b.x + 194, b.y + 84);
+      await page.mouse.down();
+      await page.mouse.move(b.x + 90, b.y + 60, { steps: 4 });
+      await page.mouse.up();
+    }
     await expect(page.locator(".busy")).toHaveText("Filtering…");
     released = true;
     for (const send of late) send();
     // The filter is done, and with it everything it does to the selection.
     await expect(page.locator(".busy")).toBeHidden();
     await expect(page.locator(".footer")).toContainText("2 of 4 rows");
-    await expect(page.locator(".cell-ref")).toHaveText(first);
+    if (!made) {
+      await expect(page.locator(".toast")).toContainText("The rows or columns moved before the click. Try again.");
+      await expect(page.locator(".cell-ref")).toHaveText("B3");
+      // Keys count again a second after the rows were drawn.
+      await page.waitForTimeout(1100);
+      await page.keyboard.press("ControlOrMeta+c");
+      await expect.poll(() => copied(page)).toBe("7");
+      return;
+    }
+    await expect(page.locator(".cell-ref")).toHaveText("A2:B3");
     await page.keyboard.press("ControlOrMeta+c");
     await expect.poll(() => copied(page)).toBe("Ada\t10\nGrace\t7");
   });
@@ -211,7 +249,7 @@ test("a selection made while a new column is read stays", async ({ page }) => {
   await page.getByRole("button", { name: "Add column" }).click();
   const dialog = page.getByRole("dialog", { name: "Add column" });
   await dialog.getByLabel("Name").fill("double");
-  await dialog.getByLabel("Formula (for formula columns)").fill("=[@amount]*2");
+  await dialog.getByRole("textbox", { name: /^Formula/ }).fill("=[@amount]*2");
   answers.start();
   await dialog.getByRole("button", { name: "Add column" }).click();
   await expect(dialog).toBeHidden();
@@ -327,7 +365,7 @@ td
 const CLASS_RULES_TEXT = "$1,234.50\t12.50%\t2024-01-15\t007\n\"Two\nlines\"\tmerged\t\tu\n";
 
 // Hand-written after the HTML a web spreadsheet puts on the clipboard: inline styles, typed
-// values and number formats as JSON attributes, formulas in R1C1 (not pasted as formulas).
+// values and number formats as JSON attributes, formulas in R1C1.
 const q = (o: unknown) => JSON.stringify(o).replace(/"/g, "&quot;");
 const INLINE_HTML = `<meta charset="utf-8"><style type="text/css"><!--td {border: 1px solid #cccccc;}br {mso-data-placement:same-cell;}--></style>`
   + `<table xmlns="http://www.w3.org/1999/xhtml" cellspacing="0" cellpadding="0" dir="ltr" border="1" style="table-layout:fixed;font-size:10pt;font-family:Arial;width:0px;border-collapse:collapse;border:none" data-sheets-root="1">`
@@ -380,7 +418,8 @@ test("cells copied in other spreadsheets paste with their values and formats", a
   expect(got.style(4, 1)).toMatchObject({ b: true, color: "#0000FF" });
   expect([got.display(4, 2), got.content(4, 2)]).toEqual(["25%", "0.25"]);
   expect(got.style(4, 2)).toMatchObject({ fill: "#FFFF00", num_fmt: "0%" });
-  expect(got.content(4, 3)).toBe("42");
+  // Its formula reads only the pasted cells, so it comes along.
+  expect([got.content(4, 3), got.display(4, 3)]).toEqual(["=C5*168", "42"]);
   expect(got.display(5, 1)).toBe("TRUE");
   expect(got.style(5, 1)).toMatchObject({ i: true });
   expect(got.display(5, 2)).toBe("=not a formula");
@@ -531,7 +570,7 @@ test("cells copy between sheets, and from a table into a sheet with their types"
   await page.getByRole("tab", { name: /^Data/ }).click();
   await go(page, "B1");
   await page.keyboard.press("ControlOrMeta+c");
-  await expect(page.locator(".toast").last()).toContainText(/Copied 1 cell$/);
+  await expect(page.locator(".toast").last()).toContainText(/Copied 1 cell\.$/);
   // Pasted on Other at B2: unqualified references are relative to Other, `$` parts stay,
   // references naming a sheet keep naming it, as in other spreadsheets.
   await page.getByRole("tab", { name: /^Other/ }).click();
@@ -668,7 +707,7 @@ test("formulas from other spreadsheets: Mod+V pastes their values, paste special
   // calling a function Alephgrid lacks pastes as its value.
   await setClipboard(page, FORMULA_TEXT, FORMULA_HTML);
   await go(page, "C1");
-  await page.keyboard.press("ControlOrMeta+Shift+v");
+  await page.keyboard.press("ControlOrMeta+Alt+v");
   await page.getByRole("menu", { name: "Paste special" }).getByRole("menuitem", { name: "Formulas (no formats)" }).click();
   await expect.poll(async () => (await cells(ws, 0, 2, 3)).content(0, 2)).toBe("=B1*2");
   let got = await cells(ws, 0, 2, 3);
@@ -700,7 +739,7 @@ test("paste special works on text and HTML from other apps", async ({ page }) =>
   await expect(page.locator(".cell-ref")).toHaveText("A1");
   const special = async (cell: string, item: string) => {
     await go(page, cell);
-    await page.keyboard.press("ControlOrMeta+Shift+v");
+    await page.keyboard.press("ControlOrMeta+Alt+v");
     await page.getByRole("menu", { name: "Paste special" }).getByRole("menuitem", { name: item, exact: true }).click();
   };
   // Tab-separated text, values transposed at E1.
@@ -851,12 +890,14 @@ test("a viewer's paste and cut change nothing and say why at the cell", async ({
     await expect(page.locator(".cell-ref")).toHaveText("A1");
     await page.locator(".grid-host").focus();
     await paste(page, "new\tcells\nmore\tcells", `<table><tr><td style="font-weight:bold">new</td></tr></table>`);
-    await expect(page.locator(".grid-note")).toContainText("Nothing was pasted: you can only view this workbook");
+    await expect(page.locator(".lock-popover")).toContainText("You can only view this workbook");
+    await expect(page.locator(".lock-popover")).toContainText("Nothing was pasted.");
     expect(await shown()).toEqual(before);
     await page.keyboard.press("Escape");
     await page.keyboard.press("Shift+ArrowDown");
     await page.keyboard.press("ControlOrMeta+x");
-    await expect(page.locator(".grid-note")).toContainText("Nothing was cut: you can only view this workbook");
+    await expect(page.locator(".lock-popover")).toContainText("You can only view this workbook");
+    await expect(page.locator(".lock-popover")).toContainText("Nothing was cut.");
     expect(await shown()).toEqual(before);
     await adminContext.close();
     await viewerContext.close();

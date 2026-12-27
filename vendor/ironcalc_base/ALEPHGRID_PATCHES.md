@@ -142,7 +142,7 @@ its own build); rerun it with the next review.
 - New `user_model/steps.rs`: `UserModel::take_step` takes the undo history out of the model as
   one `StepDiffs` (bytes that can be stored), `replay_step` undoes or redoes such a step later,
   finding each sheet by its stable id, and `cell_marks` hashes cells to tell whether someone
-  changed them since. `StepDiffs::footprint` and `cells` say what a step touched. A sheet that
+  changed them since. `StepDiffs::footprint` and `cells` say what a step touched. `sizes` says whose columns or rows it resized. A sheet that
   redo adds again gets the id it had. `common.rs` gains `take_history`; the types are exported
   from `lib.rs`. Upstream's own undo and redo are unchanged. Alephgrid keeps one undo log for
   sheets and tables (alephgrid-core `steps.rs`), which needs the diffs outside the model.
@@ -233,9 +233,199 @@ Regression: alephgrid-core `tests::scoreboard` with `data/function_cases.jsonl`.
   index". Regression: `deleting_an_earlier_sheet_keeps_the_selection_on_its_sheet` and
   alephgrid-core `tests::sheettables`.
 
-## The engine's own suite (23 December 2026)
+## The value of a part of a formula (24 December 2026)
 
-Rerun with every patch above: 2771 pass, none fails, 8 ignored (as upstream).
+- `formula_part.rs` (new): `Model::copy_to_read` makes a copy that only reads, and
+  `Model::evaluate_part` gives the value of a part of a formula in the place of a cell. For the
+  "Evaluate formula" panel. Regression: alephgrid-core `sheets::audit`.
+- `evaluation.rs`: `stored_only`. On such a copy a formula cell gives the value it holds; no cell is
+  evaluated.
+
+## A formula as a rule for cells (24 December 2026)
+
+- `formula_rule.rs` (new): `Model::evaluate_rule` says for which cells a formula written for one of
+  them holds, on a copy that only reads. `Model::rule_after` gives the formula after rows or columns
+  were inserted, deleted or moved. `typed_time` reads a text as a time of day. For allowed values by formula. Regression: alephgrid-core
+  `tests::insertthings`.
+
+## Intersection, sheet numbers and more functions (24 December 2026)
+
+- `expressions/parser/mod.rs` (`parse_common_cells`), `stringify.rs`, `move_formula.rs`,
+  `static_analysis.rs`: a space between two references keeps the cells both have. It is the call
+  `ExtraFunction::Intersect` in the tree and is written back as a space. It binds tighter than any
+  other operator but the colon. A bracketed intersection stays in its brackets.
+- `functions/extra/reference.rs` (new): `cells_in_common` (`#NULL!` when there is none) and
+  `SPARKLINE`, which checks its arguments and gives empty text; the host draws. It draws only as
+  the whole formula of a cell.
+- `functions/extra/calendar.rs` (new): `DAYSINMONTH`, `DAYSINYEAR`, `WEEKSINYEAR`, `ISLEAPYEAR`,
+  `EASTERSUNDAY`, `WEEKS`, `MONTHS`, `YEARS`. `units.rs`: `EASTERSUNDAY` shows as a date.
+- `functions/engineering/complex.rs`: `IMTANH`, `IMCOTH`, `IMLOG`. `functions/extra/aggregate.rs`:
+  `PERCENTIF`. `functions/extra/text.rs`: `ROT13`.
+- `functions/information/mod.rs`: `SHEET`, `SHEETS` and `INFO("numfile")` leave out the hidden sheets
+  that Alephgrid keeps for itself (`_rf_…`); they were counted before. `INFO("directory")`,
+  `INFO("origin")` and `INFO("osversion")` give `#N/A` with the reason instead of `#N/IMPL!`.
+- Regression: `data/function_cases.jsonl`, alephgrid-core `scoreboard_added_functions_in_formulas` and
+  `a_formula_can_draw_a_sparkline`.
+
+## More cell formats (24 December 2026)
+
+- `user_model/area_format.rs` (new): double underline, raised and lowered text, indent, rotation and
+  shrink to fit. They are packed into `Font::family` above the family class (`Font::more`,
+  `Font::set_more`): the structs keep their shape, so stored workbooks and undo steps still open and
+  the crates.io reader and writer still compile. New style paths: `font.name`, `font.underline`,
+  `font.script`, `alignment.indent`, `alignment.shrink`, `alignment.rotation`. Upstream has none.
+- The same file: `UserModel::set_area_lines` sets or takes off each side of an area (upstream can only
+  take off all four), and `UserModel::apply_named_style` works on a given area, not on the selection.
+- `types.rs`: `BorderStyle` has `Dashed`, `Hair`, `DashDot` and `DashDotDot`, at the end, because
+  stored workbooks hold the position. `user_model/border_utils.rs` ranks lines by an own table.
+- `user_model/common.rs` (`update_style`): `font.u` takes a double underline off; clearing the
+  alignment clears the packed part too.
+- `styles.rs` (`get_style_index_for_applied_style`): the packed alignment follows the alignment, not
+  the font, when a named style includes only one of them.
+
+Regression: `user_model/area_format.rs` and alephgrid-core `tests::cellformat`.
+
+## References across sheets (24 December 2026)
+
+- `spans.rs` (new): `Sheet1:Sheet3!A1` reads the same cells of every sheet from the first tab to the
+  last. In the tree it is a `WrongReferenceKind` or `WrongRangeKind` whose sheet is `First:Last`, so no
+  stored type changes. `functions/mod.rs` sends a call with such an argument to
+  `evaluate_over_sheets`; functions that do not take several sheets give `#VALUE!`, and so does a
+  span outside a function (`model.rs`). Sheets that the host keeps for itself (`_rf_…`) are left out.
+- `expressions/lexer/mod.rs` (`consume_span_of_sheets`), `expressions/parser/mod.rs`,
+  `expressions/utils/mod.rs` (`quote_name`): reading and writing one, `'Q 1:Q 4'!A1` with quotes.
+- `new_empty.rs`: a renamed sheet is renamed in spans. `user_model/common.rs` (`keep_spans`): when an
+  end is deleted or moved past the other end, the span ends at the next sheet inside, in the same undo
+  step. Formulas of array ranges (Ctrl+Shift+Enter) and defined names are not rewritten.
+- `expressions/parser/stringify.rs` (`rename_sheet_in_node`): a range on a sheet that does not exist is
+  no longer renamed along with another sheet. Upstream pointed broken references at the renamed sheet.
+- `Model::spans_read` and `Model::sheets_meant` tell a host which cells a span reads.
+
+Regression: alephgrid-core `tests::calculation`.
+
+## Calculating by hand and in rounds (24 December 2026)
+
+- `calculation.rs` (new): `Calculation { manual, iterate, max_rounds, max_change }`, set with
+  `set_calculation` and not stored by the engine. By hand, cells keep the results they have, new
+  formulas get one, and `calculate_now` or `calculate_sheet` works out the rest. With `iterate`, a
+  formula in a loop reads the value its cell had in the round before, until nothing changes by
+  `max_change` or the rounds are over. A loop through an array stays `#CIRC!`. Both are off by default.
+- `evaluation.rs`: `evaluate` keeps held cells and goes round; `user_model/common.rs` has the same
+  calls for `UserModel`.
+
+Regression: alephgrid-core `tests::calculation`.
+
+## Formulas over other workbooks (24 December 2026)
+
+- `outside.rs` (new): `Workbook::formulas_to_values` turns chosen formulas into the values their cells
+  hold, before a model is made. An import uses it for formulas such as `[1]Sheet1!A1`, which became
+  errors before.
+
+Regression: alephgrid-core `tests::calculation`.
+
+## Pivots of the host (24 December 2026)
+
+- `functions/extra/pivot.rs` (new): `GETPIVOTDATA` is calculated. The engine has no pivots of its own: it
+  asks the host's `PivotLookup` (set with `set_pivots`) which cell shows the value, and reads that cell.
+  Without a host, or when the value is not shown, the answer is `#REF!`.
+- `user_model/common.rs`: `set_pivots`, and `set_unrecorded_style`, which formats a cell outside the undo
+  history as `set_unrecorded_input` fills one.
+
+Regression: alephgrid-core `tests::pivots` and `tests::scoreboard`.
+
+## Hidden formulas (24 December 2026)
+
+- `hidden_formulas.rs` (new): `Model::set_hidden_formulas` takes the areas whose formulas are hidden, by
+  the id of their sheet. The host sets them from its sheet locks. The engine stores nothing and asks
+  nobody. `UserModel` has the same call, and copies made to read (`formula_part.rs`) keep them.
+- `functions/lookup_and_reference/mod.rs`: `FORMULATEXT` of such a cell is `#N/A`, as for a cell without
+  a formula.
+
+Regression: `test_fn_formulatext.rs` (`a_hidden_formula_is_not_told`) and alephgrid-core
+`tests::protection`.
+
+## Shown times and halves (25 December 2026)
+
+- `formatter/format.rs`: a time is taken to the nearest millisecond, or to the nearest second where the
+  format shows seconds, before it is cut into hours, minutes and seconds. `=TIME(0,13,0)` showed 0:12,
+  and seconds could show as 60.
+- `formatter/format.rs`: a half is rounded away from zero, by the number as it is written with 15 digits:
+  735416.5 as `#,##0` was 735,416 and is 735,417. A number such as -1 as `0` keeps its minus.
+
+Regression: `formatter/test/test_time.rs` (`times_that_are_not_exact`) and
+`formatter/test/test_general.rs` (`halves_are_rounded_away_from_zero`).
+
+## The bounds of a sheet are kept (25 December 2026)
+
+- `sheet_data/chunks.rs`: `SheetData::bounds` keeps the smallest area that holds every cell until a change
+  makes it untrue. The field is not saved (`#[bitcode(skip)]`), so files are as before.
+- `sheet_data/row.rs`: `first_and_last_column`.
+- `worksheet.rs`: `dimension` gives those bounds. Every formula over a range asks for them, and each time
+  every cell of the sheet was visited: a sheet with one `SUM` a row took time by the square of its rows.
+
+Regression: `sheet_data/test.rs` (`bounds_follow_every_change`, `bounds_are_not_saved`) and alephgrid-core
+`tests::sheets::range_formulas_do_not_walk_the_sheet_each`.
+
+## The build script runs only when it must (25 December 2026)
+
+- `build.rs`: it watched `.git/HEAD` and `.git/refs` in this folder, which has none. Cargo takes a missing
+  path as changed, so every command built the engine, and all that uses it, again. The script now asks git
+  where `HEAD`, `refs` and `packed-refs` are, and watches those that exist. `INFO("release")` still
+  follows the tag and the commit.
+
+Check: run `cargo build -p alephgrid-server` twice; the second run compiles nothing.
+
+## Sheet ids are not used twice (25 December 2026)
+
+- `sheet_ids.rs`, `model.rs`, `new_empty.rs`: the model remembers the highest id a sheet ever had, and a new
+  sheet gets a higher one. A new sheet took the id of a deleted last sheet, and with it all that is kept beside
+  the cells under that id. The number is not in the saved model: the host keeps it (`sheet_ids_used`,
+  `keep_sheet_ids`), and `number_sheets_after` renumbers the sheets of a file that is taken in.
+
+Regression: the tests in `sheet_ids.rs` and alephgrid-core `tests::pivots::a_new_sheet_never_has_the_id_of_a_deleted_one`.
+
+## General shows at most ten digits (25 December 2026)
+
+- `formatter/format.rs`: a number without a format shows at most 10 digits and 9 decimals. A sum with noise in
+  its last bits showed 62666510.429999687 and shows 62666510.43. The value stays exact.
+- The expected texts of the suite that had more digits are rounded to ten.
+
+Regression: `formatter/test/test_general.rs` (`general_shows_at_most_ten_digits`).
+
+## The time zone follows the host (26 December 2026)
+
+- `clock.rs`: `UserModel::follow_timezone` takes the zone of `TODAY` and `NOW` without a step in the history.
+  `set_timezone` is a change that a person can undo; a server that knows its own zone is not one.
+
+Regression: alephgrid-core `clock::tests`.
+
+## Typed dates follow a day-first format (27 December 2026)
+
+- `formatter/format.rs`: `is_day_first_date_format` tells whether a number format has the day of the month
+  before the month. `number_typed_day_first` reads a date in that order, for hosts that check what is typed.
+  `parse_date` keeps the order of the locale, so formulas read dates as before.
+- `model.rs`: `set_user_input` reads a date day first in a cell with such a format. A text that is a date only
+  month first stays text there. `get_localized_cell_content` gives what such a cell shows if that is read back
+  as the same number, and `yyyy-mm-dd` (with the time) if not.
+  This holds for every date format, not only those with the day first. A format that begins with the year
+  (`yyyy-dd-mm`) is not day first.
+- `get_cell_content_to_carry` gives what a cell holds, for another cell: a number in full, a formula, or a text
+  with a flag that says so. Cut and paste, the redo of a merge and moved rows and columns no longer type the
+  shown text again. In the steps for undo a text has the mark `'`, so a redo keeps it text; the step for the
+  style that follows takes the mark away. Nothing in Alephgrid calls `move_rows_action` or
+  `move_columns_action` yet.
+- `user_model/steps.rs`: the marks of cells use the shown text, as before.
+- `formatter/lexer.rs`: a language alone in brackets (`[$-809]`) shows nothing. It was an error. Any number of
+  them is passed over in a loop.
+
+Not changed: `auto_fill_rows` and `auto_fill_columns` of the engine still detect a series of dates by the
+order of the locale. Alephgrid does not use them.
+
+Regression: `formatter/test/test_day_first.rs`; alephgrid-core `sheets::times::tests`, `tests::comments` (rules), `tests::carried`.
+
+## The engine's own suite (25 December 2026)
+
+Rerun with every patch above: 2787 pass, none fails, 8 ignored (as upstream).
 Three more tests that pinned old results are updated: `test_convert.rs` (68 F is 20 C, not 19.65),
 `fn_regex.rs` (the third argument of REGEXTEST) and `test_defined_names.rs` (it cut a cell to another
 sheet without meaning to; that case has its own test now).

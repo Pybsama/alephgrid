@@ -1,5 +1,5 @@
 import { RevisionTracker } from "./revisions";
-import type { AssistantSettings, ComputeProfile, ErrorCode, ProfileChoice, RuntimeRequest, RuntimeStatus } from "./protocol";
+import type { AssistantSettings, ComputeProfile, ErrorCode, ProfileChoice, RuntimeRequest, RuntimeStatus, SheetsExported } from "./protocol";
 import type {
   AgentActivity, AgentConnection, AgentProposal, AgentReadUsage, Label,
   AuditEvent, AuthMode, ImportProblem, ImportRequest, Imported, Invite, JobStatus, MemberKind, Org, OrgMember, OrgRole, OpName, Params,
@@ -276,17 +276,19 @@ export const api = {
   cancelJob: (id: string, job: string) => http<void>("DELETE", `/api/workbooks/${seg(id)}/jobs/${seg(job)}`),
   // Downloads are authorized by the session cookie; no secret goes into these URLs.
   /** `tables`: every table becomes a sheet too (live formulas where a calculated column reads
-   *  only its own row); importing the file here makes them tables again. */
-  xlsxUrl(id: string, tables = false, ods = false): string {
-    return `/api/workbooks/${seg(id)}/export.${ods ? "ods" : "xlsx"}${tables ? "?tables=1" : ""}`;
+   *  only its own row); importing the file here makes them tables again. The file waits on the
+   *  server and is fetched once with `downloadUrl`. */
+  prepareXlsx(id: string, tables = false, ods = false): Promise<SheetsExported> {
+    return http("GET", `/api/workbooks/${seg(id)}/export.${ods ? "ods" : "xlsx"}?prepare=1${tables ? "&tables=1" : ""}`);
   },
-  /** A finished `export_query` file; it can be downloaded once. */
+  /** A finished `export_query` or `prepareXlsx` file; it can be downloaded once. */
   downloadUrl(id: string, download: string): string {
     return `/api/workbooks/${seg(id)}/downloads/${seg(download)}`;
   },
-  exportUrl(id: string, spec: unknown, format: string): string {
-    const q = new URLSearchParams({ spec: JSON.stringify(spec), format });
-    return `/api/workbooks/${seg(id)}/export?${q}`;
+  /** Write the rows of a table's view to a file, to be fetched once with `downloadUrl`. */
+  prepareExport(id: string, spec: unknown, format: string): Promise<SheetsExported> {
+    const q = new URLSearchParams({ spec: JSON.stringify(spec), format, prepare: "1" });
+    return http("GET", `/api/workbooks/${seg(id)}/export?${q}`);
   },
 };
 
@@ -318,11 +320,13 @@ export function stageUpload(
  *  Keep in step with the reads (`(false, _)`) of classify() in crates/alephgrid-server/src/ws.rs. */
 const READS = new Set<OpName>([
   "tables", "open_view", "update_view", "view_info", "close_view", "fetch", "stats", "query", "sheets", "sheet_fetch", "sheet_table_fetch",
+  "calculation", "book_links",
+  "table_rule_values", "table_rule_marks", "table_totals", "sheet_slicers", "sheet_pivots", "table_uses", "pivot_columns", "pivot_items", "pivot_rows",
   "view_records", "area_read", "area_stats", "area_edge",
-  "analyze", "analyses", "replace_preview", "presentation", "functions", "function_usage", "test_function", "saved_views", "history", "steps", "agent_feed", "cancel", "schema", "saved_queries", "query_versions", "materialized",
-  "sheet_names", "comments", "sheet_layout", "sheet_charts", "table_buckets", "sheet_rules", "sheet_rule_list", "sheet_locks", "sheet_outline", "sheet_links", "goal_seek", "sheet_images", "image_data", "sheet_notes", "sheet_sparklines", "sheet_trace", "count_repeats", "preview_split", "sheet_rule_problems", "sheet_rule_scales", "hidden_sheets", "column_values", "view_sql", "find_in_view", "sheet_find", "sheet_find_all",
-  "sheet_cell_detail", "sheet_region", "sheet_check_formula", "dashboards", "dashboard", "validations", "preview_transform", "inspect_formula",
-  "xlsx_compatibility", "drill", "sheet_column_texts", "sheet_range_values", "sheet_numbers",
+  "analyze", "analyses", "replace_preview", "sheet_replace_preview", "presentation", "functions", "function_usage", "test_function", "saved_views", "history", "steps", "agent_feed", "cancel", "schema", "saved_queries", "query_versions", "materialized",
+  "sheet_names", "comments", "sheet_layout", "sheet_charts", "table_buckets", "table_points", "table_boxes", "chart_cells", "chart_templates", "sheet_rules", "sheet_rule_list", "sheet_locks", "sheet_outline", "sheet_format_preview", "sheet_cell_styles", "sheet_shows", "sheet_page_setup", "sheet_links", "goal_seek", "sheet_data_tables", "sheet_scenarios", "solve", "solve_progress", "solve_stop", "sheet_flash_fill", "sheet_images", "sheet_shapes", "sheet_rule_check", "comment_people", "image_data", "sheet_notes", "sheet_sparklines", "sheet_trace", "count_repeats", "preview_split", "sheet_rule_problems", "sheet_rule_scales", "hidden_sheets", "column_values", "view_sql", "find_in_view", "sheet_find", "sheet_find_all",
+  "sheet_cell_detail", "sheet_formula_steps", "sheet_checks", "sheet_special", "sheet_region", "sheet_check_formula", "dashboards", "dashboard", "validations", "preview_transform", "inspect_formula",
+  "export_notes", "drill", "sheet_column_texts", "sheet_range_values", "sheet_range_colors", "sort_lists", "sheet_numbers",
   // The assistant: never kept, or a message would be answered twice.
   "assistant_state", "assistant_send", "assistant_stop", "assistant_clear", "assistant_sql",
   // Writes a file to download but changes no data: never kept and resent after a reconnect.
@@ -403,8 +407,19 @@ export class Rpc {
   /** Not reconnecting until `reconnectNow` (the workbook was paused while idle). */
   private paused = false;
   session = 0;
+  /** The revision of the latest change this page made: the number of its step to undo. */
+  made = 0;
+  /** The revision of the change answered last, and those of the latest changes of this page. */
+  savedAt = 0;
+  readonly ours = new Set<number>();
   /** Revisions announced so far; a skip makes the client refresh (see `RevisionTracker`). */
   readonly revisions = new RevisionTracker();
+  /** How many changes of this page were refused or lost, and why the last one was. */
+  refused = { count: 0, why: "" };
+  /** How often the connection was lost. */
+  drops = 0;
+  /** The revision the workbook was at when this connection began. */
+  greeting = 0;
   private greeted = false;
   onEvent: (e: ServerEvent) => void = () => {};
   onStatus: (s: "connecting" | "open" | "closed") => void = () => {};
@@ -415,10 +430,20 @@ export class Rpc {
 
   /** See `SaveState`. */
   get saveState(): SaveState {
-    const unacked = [...this.pending.values()].filter((p) => p.mutation).length
+    const unacked = this.drafts + [...this.pending.values()].filter((p) => p.mutation).length
       + this.kept.length + this.connecting.filter((p) => p.mutation).length;
     if (unacked) return this.ws?.readyState === WebSocket.OPEN && !(this.held && this.kept.length) ? "saving" : "unsaved";
     return this.lostChange ? "failed" : "saved";
+  }
+
+  private drafts = 0;
+  /** A change is on its way to being sent (its formula is checked first): not saved until the
+   *  returned function was called and what was sent by then is. */
+  hold(): () => void {
+    this.drafts++;
+    this.notifySave();
+    let held = true;
+    return () => { if (held) { held = false; this.drafts--; this.notifySave(); } };
   }
 
   private notifySave(): void {
@@ -430,6 +455,7 @@ export class Rpc {
   /** A change was given up without being saved (the connection did not come back in time). */
   private lose(p: Pending, message: string): void {
     this.lostChange = true;
+    this.refused = { count: this.refused.count + 1, why: message };
     p.reject(new RpcError(message, "unavailable"));
   }
   /** Called after a reconnect so views can be reopened; kept changes are resent once it settles. */
@@ -472,6 +498,7 @@ export class Rpc {
       ws.onclose = () => {
         if (this.closed || this.ws !== ws) return;
         this.ws = null;
+        this.drops++;
         for (const p of this.connecting.splice(0)) p.reject(new RpcError("not connected", "unavailable"));
         this.dropped();
         this.onStatus("closed");
@@ -633,6 +660,7 @@ export class Rpc {
         this.session = msg.session;
         // A reconnect refreshes everything anyway (`onReconnect`); the first hello starts the count.
         this.revisions.hello(msg.revision);
+        this.greeting = msg.revision;
         this.greeted = true;
       }
       let gap = false;
@@ -655,7 +683,15 @@ export class Rpc {
     if (!p) return;
     this.pending.delete(msg.id);
     if (msg.ok) {
-      if (p.mutation) this.lostChange = false;
+      if (p.mutation) {
+        this.lostChange = false;
+        if (typeof msg.revision === "number") {
+          this.made = Math.max(this.made, msg.revision);
+          this.savedAt = msg.revision;
+          this.ours.add(msg.revision);
+          if (this.ours.size > 2000) for (const old of this.ours) { this.ours.delete(old); break; }
+        }
+      }
       p.resolve(msg.result);
       this.notifySave();
       return;
@@ -681,8 +717,10 @@ export class Rpc {
       this.keep(p);
       return;
     }
-    const err = new RpcError(msg.error, msg.code);
+    // The sheet is named by its place, where another one can stand by now (a copy put before it).
+    const err = new RpcError(msg.error.replace(/^(rows, columns or cells of )sheet ".*"( were inserted, deleted or moved)/, "$1the sheet$2"), msg.code);
     err.moved = !!msg.moved;
+    if (p.mutation) this.refused = { count: this.refused.count + 1, why: err.message };
     p.reject(err);
   }
 }

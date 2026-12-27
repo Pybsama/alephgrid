@@ -4,7 +4,7 @@
 
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
-import { openFunctions, pick, Server } from "./server";
+import { openFunctions, pick, Server, menuCommand } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -50,7 +50,7 @@ test("the panel docks beside the grid, resizes, keeps its draft and runs only on
   await expect(panel.locator(".fn-tests-out")).toHaveText("Changed since the last run.");
 
   // Opening Analyze closes the panel; reopening it brings the draft back.
-  await page.getByRole("button", { name: "Analyze", exact: true }).click();
+  await menuCommand(page, "Data", /^Analyze…/);
   await expect(panel).toHaveCount(0);
   await openFunctions(page);
   await expect(page.getByRole("complementary", { name: "Analyze" })).toHaveCount(0);
@@ -249,7 +249,7 @@ test("cell autocomplete shows a published function's signature, help and example
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator(".status-dot.status-open")).toBeVisible();
   await page.getByRole("tab", { name: /Sheet1/ }).click();
-  const editor = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const editor = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   await editor.fill("=MAR");
   const help = page.getByRole("region", { name: "Function suggestions" });
   await expect(help).toContainText("MARGIN(revenue, cost)");

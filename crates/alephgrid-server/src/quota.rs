@@ -123,7 +123,7 @@ impl Counters {
         let n = j.entry(space.to_string()).or_insert(0);
         if let Some(max) = limit {
             if *n >= max {
-                return Err(exceeded(QuotaKind::Jobs, format!("this space is already running {n} bulk job(s), its limit; wait for one to finish or ask an admin to raise it")));
+                return Err(exceeded(QuotaKind::Jobs, format!("this space is already running {}, its limit; wait for one to finish or ask an admin to raise it", alephgrid_core::words::counted(*n, "bulk job"))));
             }
         }
         *n += 1;
@@ -169,7 +169,7 @@ pub fn check_storage(used: u64, adding: u64, limit: Option<u64>) -> anyhow::Resu
 pub fn check_workbooks(count: u64, limit: Option<u64>) -> anyhow::Result<()> {
     match limit {
         Some(max) if count >= max => {
-            Err(exceeded(QuotaKind::Workbooks, format!("this space already holds {count} workbook(s), its limit; delete one or ask an admin to raise it")))
+            Err(exceeded(QuotaKind::Workbooks, format!("this space already holds {}, its limit; delete one or ask an admin to raise it", alephgrid_core::words::counted(count, "workbook"))))
         }
         _ => Ok(()),
     }
@@ -183,9 +183,10 @@ impl crate::state::AppState {
 
     /// Bytes of the space's workbooks (live and trashed), and of the trashed ones alone.
     fn measure(&self, space: &str) -> anyhow::Result<(u64, u64, u64)> {
-        let live: Vec<_> = self.list()?.into_iter().filter(|w| w.meta.space == space).collect();
+        // Kept copies (versions, templates) take room too, but are no workbooks to count.
+        let live: Vec<_> = self.list_all()?.into_iter().filter(|w| w.meta.space == space).collect();
         let trash: u64 = self.trash()?.into_iter().filter(|w| w.meta.space == space).map(|w| w.size_bytes).sum();
-        Ok((live.iter().map(|w| w.size_bytes).sum::<u64>() + trash, trash, live.len() as u64))
+        Ok((live.iter().map(|w| w.size_bytes).sum::<u64>() + trash, trash, live.iter().filter(|w| w.meta.kept.is_none()).count() as u64))
     }
 
     pub fn storage_used(&self, space: &str) -> anyhow::Result<u64> {

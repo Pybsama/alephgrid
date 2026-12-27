@@ -9,7 +9,7 @@ import { icon } from "../icons";
 import type { ArgumentType, FunctionDefinition, FunctionKind, FunctionTest, FunctionTestResult, FunctionUsage, TestValue, WorkbookFunction } from "../protocol";
 import { VIEW_ONLY } from "../roles";
 import { store, stored } from "../storage";
-import { busy, confirmDialog, currentOpener, disabledFor, el, formDialog, markInvalid, pointerDrag, refusal, showMenu, toast } from "../ui";
+import { busy, confirmDialog, currentOpener, disabledFor, el, formDialog, isBusy, markInvalid, pointerDrag, refusal, showMenu, toast } from "../ui";
 import { selectBox } from "./dropdown";
 
 export interface FunctionPanel {
@@ -151,7 +151,22 @@ export function functionPanel(host: FunctionPanelHost): FunctionPanel {
   };
   const signature = (name: string, args: string[]) => el("span", { class: "fn-sig" }, el("b", {}, name), `(${args.join(", ")})`);
 
+  // A button that is drawn again while it is pressed never gets its click: the list waits.
+  let pressed = false, old = false, over = 0;
+  listView.addEventListener("pointerdown", () => {
+    clearTimeout(over);
+    pressed = true;
+    const free = () => {
+      for (const end of ["pointerup", "pointercancel"]) window.removeEventListener(end, free, true);
+      // The click comes right after the pointer goes up.
+      over = window.setTimeout(() => { pressed = false; if (old) redraw(); });
+    };
+    for (const end of ["pointerup", "pointercancel"]) window.addEventListener(end, free, true);
+  });
+
   const drawList = () => {
+    old = pressed;
+    if (pressed) return;
     const why = blocked();
     const create = el("button", { class: "btn btn-small", type: "button", onclick: () => edit("", drafts.get("") ?? EMPTY) }, icon("plus"), "New function");
     disabledFor(create, viewOnly && VIEW_ONLY, "");
@@ -905,7 +920,7 @@ export function functionPanel(host: FunctionPanelHost): FunctionPanel {
   panel.addEventListener("keydown", (e) => {
     const mod = (e.metaKey || e.ctrlKey) && !e.altKey;
     if (mod && e.key === "Enter" && at !== null) { e.preventDefault(); e.stopPropagation(); void (tab === 1 ? runTests() : runTry()); }
-    else if (mod && e.key.toLowerCase() === "s" && at !== null) { e.preventDefault(); e.stopPropagation(); if (!saveBtn.disabled) void save(); }
+    else if (mod && e.key.toLowerCase() === "s" && at !== null) { e.preventDefault(); e.stopPropagation(); if (!saveBtn.disabled && !isBusy(saveBtn)) void save(); }
     else if (e.key === "Escape" && !e.defaultPrevented && !(e.target instanceof HTMLTextAreaElement)) { e.preventDefault(); controller.close(); }
   });
 

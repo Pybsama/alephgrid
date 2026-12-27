@@ -9,6 +9,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::sheetlabels::Along;
 use crate::sheets::{CellArea, SheetInput, Sheets, MAX_COLUMNS};
 use crate::workbook::Workbook;
 use crate::sql::{ident, lit};
@@ -135,8 +136,39 @@ impl Sheets {
         Ok((area.row..area.row + used).map(|r| (area.column..area.column + area.columns).map(|c| m.get_cell_content(sheet, r as i32 + 1, c as i32 + 1).unwrap_or_default()).collect()).collect())
     }
 
+    /// What a cell holds, and whether it is text.
+    fn carried(&self, sheet: u32, row: u32, column: u32) -> (String, bool) {
+        self.model().ok().and_then(|m| m.get_cell_content_to_carry(sheet, row as i32 + 1, column as i32 + 1).ok()).unwrap_or_default()
+    }
+
+    /// The day and time in a cell that shows one. To a tenth of a millisecond:
+    /// a time that was worked out is not another one.
+    fn day_in(&self, sheet: u32, row: u32, column: u32) -> Option<String> {
+        let m = self.model().ok()?;
+        let (r, c) = (row as i32 + 1, column as i32 + 1);
+        let code = m.get_cell_style(sheet, r, c).ok()?.num_fmt;
+        match m.get_model().get_cell_value_by_index(sheet, r, c) {
+            Ok(ironcalc::base::cell::CellValue::Number(n)) if ironcalc::base::formatter::lexer::is_likely_date_number_format(&code) => Some(format!("\0{n:.9}")),
+            _ => None,
+        }
+    }
+
     fn shown(&self, sheet: u32, row: u32, column: u32) -> String {
         self.model().ok().and_then(|m| m.get_formatted_cell_value(sheet, row as i32 + 1, column as i32 + 1).ok()).unwrap_or_default()
+    }
+
+    /// What a formula gives, to tell it from others: as shown, but a number without a format with
+    /// all of its 15 digits, of which the cell may show fewer.
+    fn result_of(&self, sheet: u32, row: u32, column: u32) -> String {
+        let shown = self.shown(sheet, row, column);
+        let Ok(m) = self.model() else { return shown };
+        let (r, c) = (row as i32 + 1, column as i32 + 1);
+        match m.get_model().get_cell_value_by_index(sheet, r, c) {
+            Ok(ironcalc::base::cell::CellValue::Number(n)) if m.get_cell_style(sheet, r, c).is_ok_and(|s| s.num_fmt.eq_ignore_ascii_case("general")) => {
+                format!("{n:.14e}").parse::<f64>().map_or(shown, |n| n.to_string())
+            }
+            _ => shown,
+        }
     }
 
     /// Which rows of the area repeat an earlier one: `(rows, from the top, the one each repeats)`.
@@ -155,7 +187,11 @@ impl Sheets {
             // A formula counts by what it shows.
             let key: Vec<String> = columns.iter().map(|c| {
                 let v = &row[*c as usize];
-                if v.starts_with('=') { self.shown(sheet, area.row + i as u32, area.column + c) } else { v.clone() }
+                // `4/1/27` is not the same day in every format.
+                if let Some(day) = self.day_in(sheet, area.row + i as u32, area.column + c) {
+                    return day;
+                }
+                if v.starts_with('=') { self.result_of(sheet, area.row + i as u32, area.column + c) } else { v.clone() }
             }).collect();
             match seen.entry(key) {
                 Entry::Occupied(first) => Some(*first.get()),
@@ -169,26 +205,42 @@ impl Sheets {
         let (rows, repeated) = self.repeats(sheet, area, columns, header)?;
         let kept: Vec<usize> = (0..rows.len()).filter(|i| repeated[*i].is_none()).collect();
         let gone = (rows.len() - kept.len()) as u64;
+        let mut dates = Vec::new();
         let mut inputs = Vec::new();
         for (i, old) in rows.iter().enumerate() {
             let to = area.row + i as u32;
             for (j, had) in old.iter().enumerate() {
                 let column = area.column + j as u32;
+                let (mut text, mut moved) = (false, false);
                 let value = match kept.get(i) {
                     None => String::new(),
                     Some(from) if *from == i => continue,
                     Some(from) => {
                         let v = &rows[*from][j];
-                        if v.starts_with('=') { self.translate(v, (area.row + *from as u32, column), (sheet, to, column))? } else { v.clone() }
+                        if v.starts_with('=') { self.translate(v, (area.row + *from as u32, column), (sheet, to, column))? } else {
+                            let (held, is_text) = self.carried(sheet, area.row + *from as u32, column);
+                            if (held.clone(), is_text) == self.carried(sheet, to, column) {
+                                continue;
+                            }
+                            if self.day_in(sheet, area.row + *from as u32, column).is_some() {
+                                dates.push((to, column, self.number_format(sheet, area.row + *from as u32, column)?));
+                            }
+                            (text, moved) = (is_text, true);
+                            held
+                        }
                     }
                 };
-                if value != *had {
-                    inputs.push(SheetInput { row: to, column, value, base: None });
+                if moved || value != *had {
+                    inputs.push((SheetInput { row: to, column, value, base: None }, text));
                 }
             }
         }
         if !inputs.is_empty() {
-            self.set(sheet, &inputs)?;
+            let groups = self.undo_groups.len();
+            self.set_values(sheet, &inputs)?;
+            self.follow_dates(sheet, dates)?;
+            self.merge_groups_since(groups);
+            self.carry_values(sheet, *area, *area, Along::Rows)?;
         }
         Ok(gone)
     }
@@ -199,13 +251,16 @@ impl Sheets {
             bail!("select cells of one column to split");
         }
         let rows: Vec<Vec<String>> = self.rows_of(sheet, area)?.iter().enumerate().map(|(i, r)| {
-            // A formula is split by what it shows; a text's leading quote mark is not part of it.
-            let text = if r[0].starts_with('=') { self.shown(sheet, area.row + i as u32, area.column) } else { r[0].strip_prefix('\'').unwrap_or(&r[0]).to_string() };
+            // A formula and a date are split by what they show; a text's leading quote mark is not part of it.
+            let text = if r[0].starts_with('=') || self.day_in(sheet, area.row + i as u32, area.column).is_some() { self.shown(sheet, area.row + i as u32, area.column) } else { r[0].strip_prefix('\'').unwrap_or(&r[0]).to_string() };
             if text.is_empty() || (header && i == 0) { Vec::new() } else { by.split(&text) }
         }).collect();
         let parts = rows.iter().map(Vec::len).max().unwrap_or(0);
-        if parts > MAX_PARTS || area.column + parts as u32 > MAX_COLUMNS {
+        if parts > MAX_PARTS {
             bail!("this makes {parts} columns; at most {MAX_PARTS} fit");
+        }
+        if area.column + parts as u32 > MAX_COLUMNS {
+            bail!("this makes {parts} columns; the sheet has {} from here on", MAX_COLUMNS - area.column.min(MAX_COLUMNS));
         }
         Ok((rows, parts))
     }
@@ -364,19 +419,51 @@ impl Workbook {
                     bail!("the split writes over {} filled cells to the right; clear them or allow it", preview.replaces);
                 }
                 self.refuse_area_over_tables(*sheet, area.column, preview.parts, "splitting cells")?;
-                self.mutating("split_column", None, |wb| wb.with_sheets(|s| {
+                // The parts of what a formula gave are plain values.
+                let worked_out = self.sheets().holds_formula(*sheet, area)?;
+                let label = if worked_out { self.label_of_values(*sheet, area, crate::labelcarry::Taken::Derived)? } else { None };
+                self.mutating("split_column", None, |wb| { wb.with_sheets(|s| {
                     let (mut rows, parts) = s.split_area(*sheet, area, by, *header)?;
                     if let (true, Some(first)) = (*header && !preview.names.is_empty(), rows.first_mut()) {
                         first.clone_from(&preview.names);
                     }
-                    let inputs: Vec<SheetInput> = rows.iter().enumerate().filter(|(_, r)| !r.is_empty()).flat_map(|(i, r)| (0..parts).map(move |j| {
+                    // A date that is not split stays what it is.
+                    let whole: Vec<bool> = rows.iter().zip(area.row..).map(|(r, row)| r.len() == 1 && s.day_in(*sheet, row, area.column).is_some() && !s.typed_in(*sheet, row, area.column).starts_with('=')).collect();
+                    let whole = &whole;
+                    // What a date was split into: a part that is its day stays that day, and a part that
+                    // is no date, such as the `4` of `4 Jan 2027`, does not show as one of 1900.
+                    let groups = s.undo_groups.len();
+                    let mut dates: std::collections::HashMap<u32, (String, String)> = Default::default();
+                    for (r, row) in rows.iter().zip(area.row..).filter(|(r, _)| r.len() > 1) {
+                        if s.day_in(*sheet, row, area.column).is_none() {
+                            continue;
+                        }
+                        let code = s.number_format(*sheet, row, area.column)?;
+                        if crate::sheets::times::date_in(&r[0], &code).is_none_or(|n| n < 1.0) {
+                            let plain = crate::StylePatch { num_fmt: Some("general".into()), ..Default::default() };
+                            s.set_style(*sheet, CellArea { row, column: area.column, rows: 1, columns: 1 }, &plain)?;
+                        }
+                        let day = s.held(*sheet, row, area.column)?.number().and_then(|n| ironcalc::base::formatter::dates::from_excel_date(n as i64).ok());
+                        if let Some(day) = day {
+                            dates.insert(row, (code, day.format("%Y-%m-%d").to_string()));
+                        }
+                    }
+                    let dates = &dates;
+                    let inputs: Vec<SheetInput> = rows.iter().enumerate().filter(|(_, r)| !r.is_empty()).flat_map(|(i, r)| (whole[i] as usize..parts).map(move |j| {
                         let v = r.get(j).cloned().unwrap_or_default();
+                        let v = match dates.get(&(area.row + i as u32)) {
+                            Some((code, day)) if !v.contains(':') && crate::sheets::times::date_in(&v, code).is_some() => day.clone(),
+                            _ => v,
+                        };
                         // A part is a value, never a formula.
                         let value = if v.starts_with('=') || v.starts_with('\'') { format!("'{v}") } else { v };
                         SheetInput { row: area.row + i as u32, column: area.column + j as u32, value, base: None }
                     })).collect();
-                    s.set(*sheet, &inputs)
-                }))?;
+                    s.set(*sheet, &inputs)?;
+                    s.merge_groups_since(groups);
+                    s.carry_values(*sheet, *area, CellArea { columns: parts as u32, ..*area }, Along::Columns)
+                })?;
+                wb.carry_label(label, *sheet, &CellArea { columns: preview.parts, ..*area }, "split from worked-out cells") })?;
             }
             SplitPlace::Table { table, column } => {
                 self.mutating("split_column", None, |wb| {

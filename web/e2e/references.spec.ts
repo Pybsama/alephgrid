@@ -59,7 +59,7 @@ test("a formula beside a Table is written by clicking it, and reads what is show
   await page.keyboard.press("ArrowUp");
   for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight");
   await expect(page.locator(".cell-ref")).toHaveText("E1");
-  const input = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const input = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   const box = (await page.locator(".grid-scroller").boundingBox())!;
   await input.fill("=");
   await page.mouse.click(box.x + 80, box.y + 70);
@@ -67,7 +67,7 @@ test("a formula beside a Table is written by clicking it, and reads what is show
   await input.fill("=COUNTA(");
   await page.mouse.click(box.x + 80, box.y + 44);
   await expect(input).toHaveValue("=COUNTA(fares[carrier]");
-  await expect(page.getByRole("region", { name: "Formula references" })).toHaveText("A2:A4");
+  await expect(page.getByRole("region", { name: "Formula references" })).toHaveText("fares[carrier]");
   await input.fill("=SUM(B2:B4)");
   await input.press("Enter");
   await expect.poll(async () => (await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 1, column_count: 5 })).rows[0]?.[4]?.[0]).toBe("400");
@@ -88,7 +88,7 @@ test("dragging a formula reference preserves its destination, F4 and Escape are 
   const grid = page.locator('.grid-host');
   await grid.focus(); await page.keyboard.press('ArrowRight'); await page.keyboard.press('ArrowRight');
   await expect(page.locator('.cell-ref')).toHaveText('C1');
-  const input = page.getByRole('textbox', { name: 'Cell value or formula', exact: true });
+  const input = page.getByRole('combobox', { name: 'Cell value or formula', exact: true });
   await input.fill('=SUM(');
   const box = (await page.locator('.grid-scroller').boundingBox())!;
   // First column, rows 1–3. Drag must not select a different edit destination.
@@ -98,7 +98,13 @@ test("dragging a formula reference preserves its destination, F4 and Escape are 
   await expect(input).toBeFocused();
   await expect(page.locator('.cell-ref')).toHaveText('C1');
   await expect(page.getByRole('region', { name: 'Formula references' })).toHaveText('A1:A3');
-  await input.press(end); await input.press('F4');
+  // A range just picked is locked as a whole, and goes round. The caret stands after it already
+  // (and ⌘→ would pick the last filled cell of the row).
+  await input.press('F4');
+  await expect(input).toHaveValue('=SUM($A$1:$A$3');
+  for (const next of ['=SUM(A$1:A$3', '=SUM($A1:$A3', '=SUM(A1:A3']) { await input.press('F4'); await expect(input).toHaveValue(next); }
+  // Once the caret is moved by hand (F2), F4 locks the reference at the caret only.
+  await input.press('F2'); await input.press('F4');
   await expect(input).toHaveValue('=SUM(A1:$A$3');
   await input.press(end); await input.pressSequentially(')'); await input.press('Enter');
   const result = async () => (await ws.call('sheet_fetch', { sheet: 0, row_start: 0, row_count: 1, column_count: 3 })).rows[0]?.[2]?.[0];
@@ -115,15 +121,20 @@ test("reference hints are accessible in light and dark mode and F4 works inside 
   await ws.call('sheet_create', { name: 'Sheet' });
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator('.cell-ref')).toHaveText('A1');
-  const input = page.getByRole('textbox', { name: 'Cell value or formula', exact: true });
+  const input = page.getByRole('combobox', { name: 'Cell value or formula', exact: true });
   for (const colorScheme of ['light','dark'] as const) {
-    await page.emulateMedia({ colorScheme }); await input.fill('=B1+C2+D3+E4');
+    await page.emulateMedia({ colorScheme }); await input.fill('=B1+C2+D3+E4+B1');
+    // Each reference has the colour of its cells, and the same cells the same colour.
+    const colors = await page.locator('.formula-ink:visible span').evaluateAll((all) => all.filter((x) => /^[B-E][1-4]$/.test(x.textContent!)).map((x) => getComputedStyle(x).color));
+    expect(colors).toHaveLength(5);
+    expect(colors[4]).toBe(colors[0]);
+    expect(new Set(colors).size).toBe(4);
     const results = await new AxeBuilder({ page }).include('.reference-legend').analyze();
     expect(results.violations.filter(v => v.impact === 'serious' || v.impact === 'critical')).toEqual([]);
   }
   await input.press('Escape');
   await page.locator('.grid-host').focus(); await page.keyboard.press('F2');
-  const inline = page.getByRole('textbox', { name: 'Edit cell', exact: true });
+  const inline = page.getByRole('combobox', { name: 'Edit cell', exact: true });
   await inline.fill('=B1'); await inline.press('End'); await inline.press('F4');
   await expect(inline).toHaveValue('=$B$1'); await inline.press('Escape');
   expect((await ws.call('sheet_fetch', { sheet: 0, row_start: 0, row_count: 1, column_count: 1 })).rows[0]?.[0]).toBeFalsy();

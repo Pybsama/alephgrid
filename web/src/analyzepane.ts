@@ -4,7 +4,8 @@
 // to the rows behind any group. Plans are saved in the workbook and run on the server.
 
 import type { Rpc } from "./api";
-import { busy, el, markInvalid, toast } from "./ui";
+import { busy, el, isBusy, markInvalid, toast } from "./ui";
+import { counted } from "./format";
 import { icon } from "./icons";
 import { drawChart, resultTable } from "./analysis";
 import type {
@@ -93,7 +94,7 @@ export class AnalyzePane {
     if (!this.schema.length) {
       // U.T05: no data source yet: say what Analyze needs instead of empty pickers.
       this.body.replaceChildren();
-      this.status.textContent = "Analyze summarizes tables, and this workbook has none yet. Import a file, or turn a sheet into a table from its tab menu (Convert to table).";
+      this.status.textContent = "Analyze summarizes tables, and this workbook has none yet. Import a file, or turn a sheet into a table from its tab menu (Turn sheet into a table).";
       this.panel.querySelector<HTMLElement>("button")?.focus();
       return;
     }
@@ -336,7 +337,7 @@ export class AnalyzePane {
   private button(label: string, action: () => Promise<void>, cls = "btn"): HTMLButtonElement {
     const b = el("button", { class: cls, type: "button" }, label) as HTMLButtonElement;
     b.addEventListener("click", async () => {
-      if (b.disabled) return;
+      if (b.disabled || isBusy(b)) return;
       // Busy while the server works on it: it cannot be pressed twice (U.11a).
       const restore = busy(b);
       this.error.textContent = "";
@@ -412,7 +413,7 @@ export class AnalyzePane {
       : undefined;
     const chartEl = el("div", { class: "analysis-chart", role: "figure", "aria-label": "Analysis chart" });
     if (this.chart && (spec.kind === "summary" || spec.kind === "report")) drawChart(chartEl, spec, data, this.chartKind);
-    const summary = `${data.result.rows.length} rows · revision ${data.result.revision}${data.result.truncated ? " · more results exist" : ""}`;
+    const summary = `${counted(data.result.rows.length, "row")} · revision ${data.result.revision}${data.result.truncated ? " · more results exist" : ""}`;
     this.resultsEl.replaceChildren(
       el("h2", {}, this.name || "Analysis"),
       el("p", { class: "analyze-status" }, summary),

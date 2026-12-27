@@ -33,7 +33,7 @@ test("write, try, save, complete, call, change, go back and reopen a formula fun
   await expect(panel).toHaveCount(0);
 
   await page.getByRole("tab", { name: /Sheet1/ }).click();
-  const editor = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const editor = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   await editor.fill("=MAR");
   const help = page.getByRole("region", { name: "Function suggestions" });
   await expect(help).toContainText("MARGIN(revenue, cost)");
@@ -128,14 +128,14 @@ test("custom functions open from the menu, command search and formula help", asy
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator(".status-dot.status-open")).toBeVisible();
   const panel = page.getByRole("complementary", { name: "Custom functions" });
-  await page.keyboard.press("ControlOrMeta+k");
+  await page.keyboard.press("ControlOrMeta+Shift+k");
   await page.keyboard.type("Custom functions");
   await page.keyboard.press("Enter");
   await expect(panel).toBeVisible();
   await panel.getByRole("button", { name: "Close custom functions" }).click();
   await page.getByRole("tab", { name: /Sheet1/ }).click();
   await page.keyboard.press("Shift+F3");
-  const help = page.getByRole("dialog", { name: "Formula help" }).or(page.locator(".catalog-dialog"));
+  const help = page.getByRole("dialog", { name: "Function help" }).or(page.locator(".catalog-dialog"));
   await expect(help.getByRole("button", { name: /^HALF/ })).toBeVisible();
   await expect(help).toContainText("HALF(x)");
   await expect(help).toContainText("Half of x.");

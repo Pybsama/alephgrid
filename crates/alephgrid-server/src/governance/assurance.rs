@@ -1472,14 +1472,14 @@ fn exposure(store: &crate::auth::Store, space: &str, from: u64, to: u64, now: u6
         let since = now.saturating_sub(b.window_days as u64 * DAY_MS);
         let mut used: BTreeMap<Option<String>, f64> = BTreeMap::new();
         for (cs, st, amount, at, key) in usage {
-            let counted = matches!(st.as_str(), "pending" | "applied");
+            let counted = ex::counts(&st);
             if at >= from && at <= to {
                 let e = changesets.entry(cs).or_default();
                 if counted || e.is_empty() {
                     *e = st.clone();
                 }
             }
-            if counted && at >= since && (b.kind == ex::ExposureKind::PerKey) == key.is_some() {
+            if ex::counts_since(&st, at, since) && (b.kind == ex::ExposureKind::PerKey) == key.is_some() {
                 *used.entry(key).or_default() += ex::counted(b.direction, amount);
             }
         }
@@ -1492,7 +1492,7 @@ fn exposure(store: &crate::auth::Store, space: &str, from: u64, to: u64, now: u6
         }
     }
     out.changesets = changesets.len() as u64;
-    out.counted = changesets.values().filter(|s| matches!(s.as_str(), "pending" | "applied")).count() as u64;
+    out.counted = changesets.values().filter(|s| ex::counts(s)).count() as u64;
     out.given_back = out.changesets - out.counted;
     Ok(out)
 }
@@ -2035,7 +2035,7 @@ mod tests {
     /// value `ACME-4711`, one applied by a person, one auto-approved, one rejected, one
     /// reverted after its approval, one pending.
     fn fixture() -> Inputs {
-        let secret = json!({ "table": "invoices_secret", "inserted": 1, "sample": [{ "customer": "ACME-4711", "amount": 98765.43 }] });
+        let secret = json!({ "table": "invoices_secret", "inserted": 1, "sample": [{ "customer": "ACME-4711", "amount": 98765.43, "note": "cell-value-98765.4321-secret" }] });
         let receipts = vec![
             receipt(1, "change", "wb_1", "user:bob", json!({ "changeset": "cs_a", "state": "applied", "proposer": "agent:ac_1", "tables": secret, "op": { "sql": "UPDATE invoices_secret SET customer = 'ACME-4711'" } })),
             receipt(2, "change", "wb_1", "policy:r_auto", json!({ "changeset": "cs_b", "state": "applied", "proposer": "agent:ac_1", "auto_approved": true, "tables": secret })),
@@ -2201,10 +2201,21 @@ mod tests {
     fn the_report_holds_no_table_names_or_cell_values() {
         let dir = tempfile::tempdir().unwrap();
         let l = ledger::Ledger::open(dir.path()).unwrap();
-        let (html, _) = sign_and_render(&build(&fixture()), &l).unwrap();
-        for secret in ["invoices_secret", "ACME-4711", "98765", "customer", "Small invoices"] {
+        let (html, digest) = sign_and_render(&build(&fixture()), &l).unwrap();
+        for secret in ["invoices_secret", "ACME-4711", "cell-value-98765.4321-secret", "customer", "Small invoices"] {
             assert!(!html.contains(secret), "the report shows {secret:?}");
         }
+        // The keys and signatures are some 10,000 random hex digits, new in each run: about one
+        // run in a hundred has `98765` among them. The number is looked for in all the rest.
+        let sig: Value = serde_json::from_str(block(&html, SIG_OPEN).unwrap()).unwrap();
+        let mut rest = html.replace(&digest, "");
+        for key in ["sig", "public_key", "pq_sig", "pq_public_key", "kid", "pq_kid"] {
+            let hex = sig[key].as_str().unwrap();
+            // The page also shows the first 64 digits of the long signature.
+            rest = rest.replace(hex, "").replace(&hex[..hex.len().min(64)], "");
+        }
+        assert!(rest.len() > 5_000 && rest.contains("Signed"), "the page is still there");
+        assert!(!rest.contains("98765"), "the report shows the number of a cell");
         assert!(html.contains("cs_a") || html.contains("cs_b"), "ids are fine");
         assert!(!html.contains("<link") && !html.contains("src=\""), "self-contained");
     }
