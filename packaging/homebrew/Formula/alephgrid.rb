@@ -11,23 +11,23 @@ class Alephgrid < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/alephgrid/alephgrid/releases/download/v0.5.1/alephgrid-0.5.1-aarch64-apple-darwin.tar.gz"
-      sha256 "2d1dc0e6952bc017b05a766d8cfca6253f1a5c7a366f1106f771dfe116a390b7"
+      url "https://github.com/alephgrid/alephgrid/releases/download/v0.6.0/alephgrid-0.6.0-aarch64-apple-darwin.tar.gz"
+      sha256 "afa764bc185519356328063c3ee6f1c7ceca98cd0b99944b63b612cc0eda77b8"
     end
     on_intel do
-      url "https://github.com/alephgrid/alephgrid/releases/download/v0.5.1/alephgrid-0.5.1-x86_64-apple-darwin.tar.gz"
-      sha256 "81fcb350aa46d41bde8bb4b9419888cce3894c582a382e90e9ebedae20822f10"
+      url "https://github.com/alephgrid/alephgrid/releases/download/v0.6.0/alephgrid-0.6.0-x86_64-apple-darwin.tar.gz"
+      sha256 "44e3dbe26dba1dca9d8c0366bc09f4a12bf83db03741eec3c8bc61ee633decd5"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/alephgrid/alephgrid/releases/download/v0.5.1/alephgrid-0.5.1-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "45b9f31f1756088890de654529d5285ed43f0ff81be4dc7a9fd0c6bb125bf7c2"
+      url "https://github.com/alephgrid/alephgrid/releases/download/v0.6.0/alephgrid-0.6.0-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "4bd28cebcfd05530e25b72b70bdb5c9a66e4477de10f4f06cc29fbaf972fb7fc"
     end
     on_intel do
-      url "https://github.com/alephgrid/alephgrid/releases/download/v0.5.1/alephgrid-0.5.1-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "75a9d0f40e2cf324c264a2538b13554212246ad3dfaddc71098bfb1ce8852f0b"
+      url "https://github.com/alephgrid/alephgrid/releases/download/v0.6.0/alephgrid-0.6.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "bc542e816b175e222ace3947991013ebd6dd02f5c6e090f77b86e4e56d441da9"
     end
   end
 

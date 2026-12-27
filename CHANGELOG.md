@@ -575,6 +575,8 @@ These faults are known in this release. Each has an issue, and a fix is planned.
 - An emoji from an emoji picker is lost when it is the first character typed on a selected cell. (#159)
 - When the server stops, an open browser is sometimes not told why its workbook closed. No data is lost.
   (#161)
+- A change made at the very moment a copy of the workbook is taken (a backup, a version, a duplicate)
+  can fail with an error, rarely. The copy is complete. Make the change again. (#166)
 
 ## 0.5.1 - 2026-12-24
 
