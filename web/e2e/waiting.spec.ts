@@ -46,6 +46,16 @@ const PART = new Set([
   "a table's sort in the toolbar, then a press on another cell and a paste: as after waiting, or nothing and a message",
   "Undo of a value, then a press on another cell and a double press and +x: as after waiting, or nothing and a message",
   "Redo of a value in a table, then a press on another cell and a double press and +x: as after waiting, or nothing and a message",
+  "Sort Z to A in the toolbar and a press on a row that moves, then a word after a moment: for the cell that was pressed, which is selected",
+  "Sort Z to A in the toolbar and a press on a row that moves, then Mod+C and Mod+V in D9 after a moment: for the cell that was pressed, which is selected",
+  "Insert row above and a press on a row that moves, then Delete after a moment: for the cell that was pressed, which is selected",
+  "a table's sort in the toolbar and a press on a row that moves, then a word after a moment: for the cell that was pressed, which is selected",
+  "Insert row above and a double press on a row that moves, then a word as soon as it is selected: nothing is changed, and it is said",
+  "a table's sort in the toolbar and a press on a row that moves, then Delete as soon as it is selected: nothing is changed, and it is said",
+  "a press 60 ms after an insert in a table of 1,000 rows selects the cell that is there then",
+  "a press 60 ms after a sort in a table of 1,000 rows selects the cell that is there then",
+  "Insert row above, then a press on the row above, which did not move, and a key: as after waiting",
+  "Insert row above, then a press on the letter of a column, which did not move, and a key: as after waiting",
   "“total 1234” with a key that cannot wait, after an insert in a sheet: nothing of it is entered, and all of it is named",
   "Insert table rows above, then a value that its column refuses, then two more: nothing behind it is written",
   "Insert row above, and somebody else fills the cell before the answer is here: the word is not entered over it, and named",
@@ -331,7 +341,7 @@ const MOVES: Record<string, Command> = {
 };
 /** An item of the menu that a press opens, unless the press was given up. */
 const inMenu = async (page: Page, item: RegExp) => {
-  const menu = page.locator(".menu"), given = page.locator(".toast", { hasText: /Try again|not (entered|carried out)/ });
+  const menu = page.locator(".menu"), given = page.locator(".toast, .entry-refused", { hasText: /Try again|not (entered|carried out|saved)/i });
   await expect(menu.or(given).first()).toBeVisible();
   if (await menu.count()) await pick(page, item);
 };
@@ -386,7 +396,7 @@ for (const [what, command] of Object.entries(MOVES)) for (const [then, act] of O
       // With an answer that is late, another record is there when the press is done: it is for none.
       if (JSON.stringify(got) !== JSON.stringify(end) || (ms && !/of a value/.test(what))) {
         expect(got, how).toEqual(base);
-        expect(said, how).toMatch(/not (entered|carried out)|Try again/);
+        expect(said, how).toMatch(/not (entered|carried out|saved)|Try again/i);
         if (typedBy[then]) expect(said, how).toContain(typedBy[then]);
       }
       // The command that moved nothing left the cell where it was.
@@ -394,6 +404,142 @@ for (const [what, command] of Object.entries(MOVES)) for (const [then, act] of O
       await l.close();
     }
   });
+
+const ref = (page: Page) => page.locator(".cell-ref");
+const MOVERS = Object.fromEntries(Object.entries(MOVES).filter(([k]) => !/of a value/.test(k)));
+const rowOf = (what: string) => (what.startsWith("a table's sort") ? 3 : 4);
+/** Done once the person had time to look: it is for the cell that they pressed, which is selected. */
+const LATER: Record<string, (page: Page, l: Look) => Promise<void>> = {
+  "a word": async (page) => { await word(page, "zz"); },
+  "Delete": async (page) => { await press(page, "Delete"); },
+  "a paste": async (page) => { await paste(page, "PP"); },
+  "Mod+C and Mod+V in D9": async (page) => { await press(page, "ControlOrMeta+c"); await goToCell(page, "D9"); await press(page, "ControlOrMeta+v"); },
+};
+for (const [what, command] of Object.entries(MOVERS)) for (const [then, act] of Object.entries(LATER)) {
+  if (command.table && /Mod/.test(then)) continue;
+  check(`${what} and a press on a row that moves, then ${then} after a moment: for the cell that was pressed, which is selected`, async ({ context }) => {
+    // Only Chromium lets a test read what was copied.
+    if (/Mod/.test(then) && !CHROMIUM) return;
+    const r = rowOf(what), at = `B${r + 1}`, waited = await look(context, !!command.table), [x, y] = await box(waited.page, r, 1);
+    await command.ready?.(waited);
+    await command.go(waited.page, waited);
+    await done(waited);
+    await atRest(waited);
+    await waited.page.bringToFront();
+    await waited.page.mouse.click(x, y);
+    await act(waited.page, waited);
+    const end = (await atRest(waited)).cells;
+    await waited.close();
+    for (const [ms, clicks] of ALL ? [[0, 1], [200, 1], [500, 1], [200, 2]] : [[200, 1]]) {
+      const l = await look(context, !!command.table), { page } = l;
+      await page.bringToFront();
+      await command.ready?.(l);
+      lateness(l, { ms, out: false });
+      await command.go(page, l);
+      await page.waitForTimeout(60);
+      if (clicks === 1) await page.mouse.click(x, y); else await page.mouse.click(x, y, { button: "right" });
+      await expect(ref(page)).toHaveText(at);
+      l.line.ms = 0;
+      await page.waitForTimeout(1500);
+      if (await page.locator(".menu").count()) await press(page, "Escape");
+      await expect(ref(page)).toHaveText(at);
+      await act(page, l);
+      const got = (await atRest(l)).cells;
+      expect(got, `${ms} ms\nsaid: ${await l.said()}\ngot: ${JSON.stringify(got)}\nwaited: ${JSON.stringify(end)}`).toEqual(end);
+      await l.close();
+    }
+  });
+}
+
+// In the first moment after the rows are drawn the person has not seen them yet.
+for (const [what, command] of Object.entries(MOVERS)) for (const clicks of [1, 2]) for (const [then, act] of Object.entries({ "a word": LATER["a word"], "Delete": LATER["Delete"] }))
+  check(`${what} and a ${clicks === 2 ? "double " : ""}press on a row that moves, then ${then} as soon as it is selected: nothing is changed, and it is said`, async ({ context }) => {
+    for (const ms of ALL ? [100, 400] : [300]) {
+      const l = await look(context, !!command.table), { page } = l, r = rowOf(what);
+      await page.bringToFront();
+      await command.ready?.(l);
+      const before = [...(await l.state()).cells].map((x) => JSON.stringify(x)).filter((x) => /[a-z0-9]/i.test(x.replaceAll("null", ""))).sort();
+      lateness(l, { ms, out: false });
+      await command.go(page, l);
+      const [x, y] = await box(page, r, 1);
+      if (clicks === 1) await page.mouse.click(x, y); else await page.mouse.dblclick(x, y);
+      await expect(ref(page)).toHaveText(`B${r + 1}`);
+      if (clicks === 2) await expect(page.locator(".grid-editor").first()).toBeVisible();
+      await act(page, l);
+      await expect.poll(() => l.said()).toMatch(/moved before the click/);
+      if (clicks === 2) await press(page, "Escape");
+      const { cells } = await atRest(l), said = await l.said();
+      expect(cells.map((x) => JSON.stringify(x)).filter((x) => /[a-z0-9]/i.test(x.replaceAll("null", ""))).sort(), said).toEqual(before);
+      await expect(ref(page)).toHaveText(`B${r + 1}`);
+      const note = page.locator(".entry-refused");
+      if (then === "a word") { await expect(note).toContainText("“zz”"); await expect(note.getByRole("button", { name: "Correct" })).toBeVisible(); } else expect(said).toMatch(/not carried out/);
+      await l.close();
+    }
+  });
+
+for (const [what, op] of [["an insert", "Insert table rows above"], ["a sort", "a table's sort in the toolbar"], ["an Undo of an insert", ""]] as const)
+  check(`a press 60 ms after ${what} in a table of 1,000 rows selects the cell that is there then`, async ({ context }) => {
+    for (const way of ALL ? ["press", "press", "press", "double", "drag", "shift"] : ["press"]) {
+      const l = await look(context, false), { page, ws } = l;
+      await ws.call("create_table_from_query", { name: "big", sql: "SELECT i AS id, 'c' || (i * 7919 % 1000) AS city, 'n' || i AS note FROM range(1000) r(i) ORDER BY i" });
+      await page.bringToFront();
+      await page.getByRole("tab", { name: "big", exact: true }).click();
+      await goToCell(page, "B3");
+      await expect(page.locator(".formula-input")).toHaveValue(/^c/);
+      if (op.includes("sort")) await COMMANDS[op].ready!(l);
+      if (!op) { await COMMANDS["Insert table rows above"].go(page, l); await atRest(l); await press(page, "ControlOrMeta+z"); } else await COMMANDS[op].go(page, l);
+      await page.waitForTimeout(60);
+      const [x, y] = await box(page, 7, 1);
+      if (way === "drag") { await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x, y + 24, { steps: 3 }); await page.mouse.up(); }
+      else if (way === "double") await page.mouse.dblclick(x, y);
+      else if (way === "shift") { await page.keyboard.down("Shift"); await page.mouse.click(x, y); await page.keyboard.up("Shift"); }
+      else await page.mouse.click(x, y);
+      // A sort by itself puts the selection on the first record.
+      await expect(ref(page), way).toHaveText(way === "shift" ? /^B[234]:B8$/ : way === "drag" ? /^B8(:B9)?$/ : "B8");
+      if (way === "double") await expect(page.locator(".grid-editor").first()).toBeVisible();
+      await l.close();
+    }
+  });
+
+// What did not move is what the person saw: all goes on as after waiting.
+for (const [where, r, c, act] of [["the row above", 0, 1, LATER["a word"]], ["an empty cell far below", 9, 4, LATER["a word"]], ["the letter of a column", -1, 1, LATER["Delete"]]] as const)
+  check(`Insert row above, then a press on ${where}, which did not move, and a key: as after waiting`, async ({ context }) => {
+    const ends: State["cells"][] = [];
+    for (const ms of ALL ? [null, 0, 100, 400] : [null, 300]) {
+      const l = await look(context, false), { page } = l;
+      await page.bringToFront();
+      lateness(l, { ms: ms ?? 0, out: false });
+      await COMMANDS["Insert row above"].go(page, l);
+      if (ms === null) { await done(l); await atRest(l); }
+      await page.mouse.click(...await box(page, r, c));
+      await act(page, l);
+      ends.push((await atRest(l)).cells);
+      expect(ends.at(-1), `${ms} ms: ${await l.said()}`).toEqual(ends[0]);
+      expect(await l.said()).toBe("");
+      await l.close();
+    }
+  });
+
+check("Insert row above, then Replace in the find bar at once: as after waiting", async ({ context }) => {
+  const ends: State["cells"][] = [];
+  for (const ms of [null, 400]) {
+    const l = await look(context, false), { page } = l;
+    await page.bringToFront();
+    await press(page, "ControlOrMeta+Shift+h");
+    const bar = page.locator(".find-bar");
+    await bar.getByRole("textbox", { name: "Replace with" }).fill("y");
+    await bar.getByRole("searchbox", { name: "Find" }).fill("x");
+    await expect(bar.getByRole("status")).toHaveText("5 matches");
+    await goToCell(page, "B3");
+    lateness(l, { ms: ms ?? 0, out: false });
+    await COMMANDS["Insert row above"].go(page, l);
+    if (ms === null) { await done(l); await atRest(l); }
+    await bar.getByRole("button", { name: "Replace", exact: true }).click();
+    ends.push((await atRest(l)).cells);
+    expect(ends.at(-1), `${ms} ms`).toEqual(ends[0]);
+    await l.close();
+  }
+});
 
 // An entry that is given up is given up whole, also what is typed of it after the rows are there.
 for (const table of [false, true]) for (const [text, keys] of [["total 1234", ["total 12", "ControlOrMeta+z", "34"]], ["tehthe cat", ["teh", "ControlOrMeta+z", "the cat"]], ["it's-okso far", ["it's-ok", process.platform === "darwin" ? "Alt+Backspace" : "Control+Backspace", "so far"]]] as [string, string[]][])
@@ -541,6 +687,7 @@ check("that keys wait is shown with their text and told once, and a right click 
   await expect(page.locator(".busy")).toBeHidden();
   const told = await page.evaluate(() => (window as unknown as { told: string[] }).told);
   expect(told.filter((t) => /What you type is entered/.test(t))).toEqual(["What you type is entered when the rows are there."]);
+  await expect(page.locator(".cell-ref")).toHaveText("B6");
   // The entry before it ended with the click, as it does when nothing waits.
   expect((await atRest(l)).cells[2][1]).toBe("word");
   await l.close();

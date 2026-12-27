@@ -769,8 +769,9 @@ test("keys that wait for inserted rows are corrected, end at a press on another 
   go();
   await expect.poll(async () => (await column(ws, "Calc", 1)).slice(1, 3)).toEqual(["kept", "word"]);
   await expect(editor(page)).toBeHidden();
-  await expect(page.locator(".toast").last()).toContainText("The rows or columns moved before the click. Try again.");
-  await expect(at(page)).toHaveText("B2");
+  // What is there now is selected, and never the cell that the person left.
+  await expect(at(page)).not.toHaveText("B2");
+  await page.waitForTimeout(1100);
   // Nor for another sheet.
   await goToCell(page, "B2");
   go = gate(line, ["sheet_insert_rows"]);

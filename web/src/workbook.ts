@@ -134,7 +134,7 @@ const STAYS = /^(edit|fill|paste|clear cells|format|clear format|replace)$/i;
 const MOVED = "rows, columns or cells of the sheet were added, deleted or moved before it was saved.";
 /** Cells of a table by row and column name, with the record each one belongs to. */
 type ShownCells = Map<string, { record: number; value: CellValue }>;
-const KEEPING = "What you type is entered when the rows are there";
+const KEEPING = "What you type is entered when the rows are there", WAITING = "Waiting for the rows";
 const SHIFTED = "rows or columns were added, deleted or moved while you were typing.";
 const ROW_LOST = "the row typed above it was not saved.";
 const ROW_SAME = "the entry made just before it in the same new row was not saved.";
@@ -959,6 +959,7 @@ export class WorkbookScreen {
           self.updateReferenceHints();
         },
         doubleClick: (cell) => self.pivots.open(cell.r, cell.c),
+        opensElse: (cell) => self.pivots.has(cell.r, cell.c),
         toggleCheck: (cell) => self.toggleCheck(cell),
         pick: (cell, box) => void self.pickValue(cell, box),
         addColumn: (c) => { const area = model.addsColumnTo(c); if (area) void self.columns.addDialog(area); },
@@ -983,11 +984,17 @@ export class WorkbookScreen {
         others: (range) => self.changedByOthers(range),
         copying: () => self.copying > 0,
         keeping: (text) => self.keepingKeys(text),
-        notEntered: (text, commands, why) => {
+        notEntered: (entries, commands, why, pressed) => {
+          const text = entries.map((t) => t.trim().replace(/\s+/g, " ")).join(" "), id = self.active?.id;
+          if (pressed && entries.length && id !== undefined) {
+            // It is kept for the person to enter it, in the cell that they choose.
+            self.keepDraft({ sheet: id, ...pressed }, entries[0], entries[0].length, `Not saved: ${why![0].toLowerCase()}${why!.slice(1)}. The cell shows what is there now.`, false, "moved");
+            if (entries.length === 1 && !commands) return;
+          }
           const lost = text ? `“${text}” was not entered${commands ? ", and the command after it was not carried out" : ""}` : commands ? "The command after it was not carried out" : "The keys you pressed were not entered";
           // A press alone is nothing that is lost.
-          if (why && !text && !commands) toast(`${sentence(why)} Try again.`);
-          else toast(why ? `${sentence(why)} ${lost}.` : `${text || !commands ? lost : "The command was not carried out"}: the rows or columns were still being moved.`, "error", 15_000);
+          if (why && !text && !commands && !pressed) toast(`${sentence(why)} Try again.`);
+          else toast(why ? `${sentence(why)} ${lost}.${pressed ? " The selected cell shows what is there now." : ""}` : `${text || !commands ? lost : "The command was not carried out"}: the rows or columns were still being moved.`, "error", 15_000);
         },
         paste: (at, text, html) => self.somewhere(() => self.paste(at, text, html)),
         columnResized: (c, w) => self.columnResized(c, w),
@@ -5096,20 +5103,22 @@ export class WorkbookScreen {
   /** Keys wait for the rows, with this text in them; null: not any more. The line shows the text,
    *  which is in no cell yet. */
   private keepingKeys(text: string | null): void {
+    const waits = () => this.busyEl.textContent!.startsWith(KEEPING) || this.busyEl.textContent!.startsWith(WAITING);
+    const words = () => (this.grid.keptText && !this.grid.keepsPress ? KEEPING : WAITING);
     if (text === null) {
       clearTimeout(this.keepingTimer);
       this.keepingTimer = 0;
       this.keepingShown = false;
       this.keepingSaid.textContent = "";
-      if (this.busyEl.textContent!.startsWith(KEEPING)) this.busy(null);
+      if (waits()) this.busy(null);
       return;
     }
     const line = () => {
       const all = this.grid.keptText, shown = all.length > 60 ? `…${all.slice(-60)}` : all;
-      if (this.busyEl.hidden || this.busyEl.textContent!.startsWith(KEEPING)) this.busy(shown ? `${KEEPING}: “${shown}”` : `${KEEPING}…`);
+      if (this.busyEl.hidden || waits()) this.busy(shown ? `${words()}: “${shown}”` : `${words()}…`);
     };
     // Not for a moment that nobody notices.
-    if (!this.keepingTimer) this.keepingTimer = window.setTimeout(() => { this.keepingSaid.textContent = `${KEEPING}.`; line(); this.keepingShown = true; }, 150);
+    if (!this.keepingTimer) this.keepingTimer = window.setTimeout(() => { this.keepingSaid.textContent = `${words()}.`; line(); this.keepingShown = true; }, 150);
     else if (this.keepingShown) line();
   }
   private keepingShown = false;
@@ -5164,25 +5173,37 @@ export class WorkbookScreen {
     this.rearranged = run.then(() => {}, () => {});
     return run;
   }
-  /** What is on the screen in `range`, to tell later whether it is the same there: the records of a table,
-   *  and in ordinary cells their values and how the sheet lay. */
+  /** What is on the screen in `range`, to tell later whether it is the same there: the records of a table;
+   *  in ordinary cells the values of the rows, or of the columns for a press on their letters. */
   private seenAt(range: Range, on: PressedOn): () => boolean {
     const id = this.active?.id;
+    /** null: it cannot be told. */
     const look = (): string | null => {
       if (this.active?.id !== id || on === "all") return "";
       const { model } = this, out: unknown[] = [], c1 = Math.min(range.c1, range.c0 + 200);
       let beside = false;
-      for (let c = range.c0; c <= c1; c++) { const area = model.at(c); if (area) out.push([area.name, area.column(c)?.name]); else beside = true; }
+      for (let c = range.c0; c <= c1; c++) {
+        const area = model.at(c);
+        if (area) { out.push([area.name, area.column(c)?.name]); continue; }
+        beside = true;
+        if (on !== "columns") continue;
+        // Where they stand changes with the rows, and is no sign of another column.
+        const values: string[] = [], rows = model.info?.rows ?? 0;
+        if (rows > 5000) return null;
+        for (let r = 0; r < rows; r++) { const v = model.base(r, c); if (v === undefined) return null; if (v !== "") values.push(String(v)); }
+        out.push(values.sort());
+      }
       if (on === "cells") for (let r = range.r0; r <= Math.min(range.r1, range.r0 + 500); r++) {
         for (const area of model.tables) if (r > 0 && area.c0 <= range.c1 && area.c1 >= range.c0) {
           const record = area.isRecord(r) ? area.record(r - 1) : r - area.lastRow;
           if (record === undefined) return null;
           out.push(record);
         }
+        if (!beside) continue;
+        for (let c = range.c0; c <= c1; c++) if (!model.known(r, c)) return null;
         // The whole row: a value can be there twice, and a command can be for the row.
-        if (beside) for (let c = 0; c < 64; c++) if (!model.at(c)) out.push(model.base(r, c) ?? null);
+        for (let c = 0; c < 64; c++) if (!model.at(c)) out.push(model.base(r, c) ?? "");
       }
-      if (beside) out.push(this.sheets.find((s) => s.id === id)?.layout, this.lay(id!, range.r0)?.layout);
       return JSON.stringify(out);
     };
     const was = look();

@@ -110,6 +110,7 @@ export class Pivots {
   fields(r: number, c: number): void { const p = this.at(r, c); if (p) this.panel.open(p, true); }
 
   /** A double click: the rows behind a value, or the fields when a label was hit. */
+  has(r: number, c: number): boolean { return !!this.at(r, c); }
   open(r: number, c: number): boolean {
     const p = this.at(r, c);
     if (!p) return false;

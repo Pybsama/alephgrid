@@ -161,10 +161,10 @@ test("a filtered table copies only the rows it shows", async ({ page }) => {
 // A filter is first seen through its event, and its own reply refreshes the sheet once more. The
 // selection made before either arrives belongs to the person: nothing may pull it back. It is made in the
 // rows as they are then. One made with the pointer is for the rows that were seen: when others are there,
-// it is not made, and that is said.
+// the cell that was pressed is selected and no more, and that is said. The next key is for that cell.
 for (const [when, eventsToo] of [["the rows are shown but the filter's reply is late", false], ["nothing of the filter has arrived yet", true]] as const) for (const how of ["pointer", "keys"]) {
   const made = how === "keys" || !eventsToo;
-  test(`a selection made with the ${how} while a filter runs ${made ? "stays" : "is not made over other rows"}: ${when}`, async ({ page }) => {
+  test(`a selection made with the ${how} while a filter runs ${made ? "stays" : "goes to the pressed cell and not over other rows"}: ${when}`, async ({ page }) => {
     await recordClipboard(page);
     const wb = await server.createWorkbook("Late filter");
     await server.api(`/api/workbooks/${wb}/import?filename=people.csv`, { method: "POST", body: "name,amount\nAda,10\nLinus,-3\nGrace,7\nKen,-1\n" });
@@ -192,9 +192,10 @@ for (const [when, eventsToo] of [["the rows are shown but the filter's reply is 
     if (how === "keys") await page.keyboard.press("ControlOrMeta+a");
     else {
       const b = (await page.locator(".grid-host").boundingBox())!;
-      await page.mouse.move(b.x + 90, b.y + 60);
+      // From the row that moves up to the one that stays.
+      await page.mouse.move(b.x + 194, b.y + 84);
       await page.mouse.down();
-      await page.mouse.move(b.x + 194, b.y + 84, { steps: 4 });
+      await page.mouse.move(b.x + 90, b.y + 60, { steps: 4 });
       await page.mouse.up();
     }
     await expect(page.locator(".busy")).toHaveText("Filtering…");
@@ -205,7 +206,9 @@ for (const [when, eventsToo] of [["the rows are shown but the filter's reply is 
     await expect(page.locator(".footer")).toContainText("2 of 4 rows");
     if (!made) {
       await expect(page.locator(".toast")).toContainText("The rows or columns moved before the click. Try again.");
-      await expect(page.locator(".cell-ref")).toHaveText("A2");
+      await expect(page.locator(".cell-ref")).toHaveText("B3");
+      await page.keyboard.press("ControlOrMeta+c");
+      await expect.poll(() => copied(page)).toBe("7");
       return;
     }
     await expect(page.locator(".cell-ref")).toHaveText("A2:B3");
