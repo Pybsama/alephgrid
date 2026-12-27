@@ -46,14 +46,14 @@ export interface FindProvider {
     columns?(): string[];
     /** Offered beside the columns when there are several: replace in all of them (column ""). */
     every?(): string;
-    /** How many cells would change, and the first of them. */
-    preview(find: string, replacement: string, matchCase: boolean): Promise<{ cells: number; sample: Change[] }>;
+    /** How many cells would change, of how many that match, and the first of them. */
+    preview(find: string, replacement: string, matchCase: boolean): Promise<{ cells: number; matches: number; sample: Change[] }>;
     /** Replace what the last preview counted. The bar previews what its fields say right before. */
     apply(find: string, replacement: string, matchCase: boolean): Promise<{ cells: number; step: number }>;
     /** What a person has to know before replacing here. */
     note?(): string;
-    /** Replace in the active cell, which is a match. False when it was not changed. */
-    one(at: { r: number; c: number }, find: string, replacement: string, matchCase: boolean): Promise<boolean>;
+    /** Replace in the active cell, which is a match. False, or why, when it was not changed. */
+    one(at: { r: number; c: number }, find: string, replacement: string, matchCase: boolean): Promise<boolean | string>;
   };
 }
 
@@ -62,6 +62,8 @@ export interface FindHost {
   closed(): void;
   /** Show which cells the bar is kept to (null: none). */
   outline(area: CellArea | null): void;
+  /** Done when the rows that a command of the person moves are there. */
+  rowsThere(): Promise<void>;
   /** The step an Undo would take back now; undefined while it is not known. */
   undoStep(): number | null | undefined;
   /** Take back this step. */
@@ -272,7 +274,8 @@ export class FindBar {
         this.just = true;
         this.typed = false;
         store(this.storeKey, JSON.stringify(this.made));
-        toast(`Replaced ${formatCount(cells)} ${cells === 1 ? "cell" : "cells"}. Undo (⌘Z) takes it back in one step.`, "success");
+        const left = this.matched - cells;
+        toast(`Replaced ${formatCount(cells)} ${cells === 1 ? "cell" : "cells"}${left > 0 ? `; ${formatCount(left)} ${left === 1 ? "match was left as it is" : "matches were left as they are"}` : ""}. Undo (⌘Z) takes it back in one step.`, "success");
       }
       await this.refresh(false, cells ? `${formatCount(cells)} replaced` : "Nothing was replaced");
     }));
@@ -285,7 +288,7 @@ export class FindBar {
     if (this.working) return;
     this.working = true;
     this.ready();
-    try { await run(); } catch (e) { this.fail((e as Error).message); }
+    try { await this.host.rowsThere(); await run(); } catch (e) { this.fail((e as Error).message); }
     this.working = false;
     this.ready();
   }
@@ -329,11 +332,12 @@ export class FindBar {
     if (this.broken) return false;
     this.fail(null);
     const mine = ++this.seq;
-    const { cells: n, sample } = await r.preview(this.input.value, this.replacement.value, this.matchCase);
+    const { cells: n, matches, sample } = await r.preview(this.input.value, this.replacement.value, this.matchCase);
     if (mine !== this.seq) return false;
     this.previewed = true;
     this.over = n > r.most;
-    this.said(n === 0 ? "No cell to replace" : `${formatCount(n)} ${n === 1 ? "cell" : "cells"} ${this.over ? "match" : "will change"}${this.column ? ` in ${this.column}` : ""}`);
+    this.matched = matches;
+    this.said(n === 0 ? "No cell to replace" : n < matches && !this.over ? `${formatCount(n)} of ${formatCount(matches)} matches will change${this.column ? ` in ${this.column}` : ""}` : `${formatCount(n)} ${n === 1 ? "cell" : "cells"} ${this.over ? "match" : "will change"}${this.column ? ` in ${this.column}` : ""}`);
     if (show) this.showChanges(sample, n);
     if (this.over) this.fail(`${formatCount(n)} cells match, and at most ${formatCount(r.most)} can be replaced at once. Find a longer text that fewer cells have, or use Replace for one match at a time.`);
     return n > 0 && !this.over;
@@ -365,9 +369,10 @@ export class FindBar {
       const here = inScope && (await p.find(this.input.value, this.matchCase, at.r, false, false)).hits.some((h) => h.row === at.r && h.columns.includes(at.c));
       if (!here) { await this.step(false); return; }
       const changed = await r.one(at, this.input.value, this.replacement.value, this.matchCase);
-      if (changed) this.typed = true;
+      if (changed === true) this.typed = true;
+      else if (changed) toast(changed);
       await this.step(false);
-      await this.refresh(false, changed ? "1 replaced" : "");
+      await this.refresh(false, changed === true ? "1 replaced" : "");
     });
   }
 
@@ -420,6 +425,8 @@ export class FindBar {
   }
 
   private previewed = false;
+  /** The cells that matched in the last preview. */
+  private matched = 0;
   /** The preview counted more cells than can be replaced at once. */
   private over = false;
   /** What the last count left out, and why. */

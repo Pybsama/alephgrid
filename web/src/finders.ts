@@ -23,7 +23,6 @@ export interface FinderHost {
   openSheet(index: number): Promise<void>;
   refresh(): Promise<void>;
   editText(row: number, column: number): string;
-  layout(sheet: number, row: number): number | null;
   /** Save what a person could have typed in this cell; false when it was refused (and said). */
   write(row: number, column: number, value: string): Promise<boolean>;
   /** Why this person cannot change these cells at all, or null. */
@@ -114,13 +113,13 @@ export function tableFinder(host: FinderHost, table: string): FindProvider {
       every: () => "All text columns",
       preview: async (find, replacement, matchCase) => {
         const area = host.table(table);
-        if (!area) return { cells: 0, sample: [] };
+        if (!area) return { cells: 0, matches: 0, sample: [] };
         // The rows on screen: with a filter, those it hides are not searched and not changed.
         const only = rows() ?? (area.filtered ? { start: 0, count: area.info.row_count } : undefined);
         const spec: ReplaceSpec = { table, find, replacement, match_case: matchCase, columns: targets(), ...(only ? { rows: { view_id: area.info.view_id, ...only } } : {}) };
         const p = await host.rpc.call("replace_preview", { spec });
         pending = { spec, revision: p.sample.revision };
-        return { cells: p.matches, sample: p.sample.rows.map(([before, after, column]) => ({ at: String(column), before: String(before ?? ""), after: String(after ?? "") })) };
+        return { cells: p.matches, matches: p.matches, sample: p.sample.rows.map(([before, after, column]) => ({ at: String(column), before: String(before ?? ""), after: String(after ?? "") })) };
       },
       apply: async () => {
         if (!pending) throw new Error("Nothing was counted to replace");
@@ -210,7 +209,7 @@ export function sheetFinder(host: FinderHost, sheet: { index: number; name: stri
       refused: () => host.refusal(),
       preview: async (find, _replacement, matchCase) => {
         const p = await preview(find, matchCase);
-        return { cells: p.cells, sample: p.sample.map((s) => ({ at: `${host.bar.allSheets ? `${s.sheet} ` : ""}${columnLetter(s.column)}${s.row + 1}`, before: s.before, after: s.after })) };
+        return { cells: p.cells, matches: p.matches, sample: p.sample.map((s) => ({ at: `${host.bar.allSheets ? `${s.sheet} ` : ""}${columnLetter(s.column)}${s.row + 1}`, before: s.before, after: s.after })) };
       },
       apply: async (find, replacement, matchCase) => {
         const search = searchOf(find, matchCase), area = scope();
@@ -223,22 +222,12 @@ export function sheetFinder(host: FinderHost, sheet: { index: number; name: stri
       },
       one: async ({ r, c }, find, replacement, matchCase) => {
         const search = searchOf(find, matchCase);
-        if (search.regex || search.wildcards || search.whole) {
-          // The server knows the pattern, and a whole cell.
-          const n = await host.rpc.call("sheet_replace", { sheet: current(), search, replacement, area: { row: r, column: c, rows: 1, columns: 1 } });
-          await host.refresh();
-          return n > 0;
-        }
-        const text = host.editText(r, c);
-        // What a formula shows is not in its text, unless formulas are searched.
-        if (text.startsWith("=") && !search.formulas) return false;
-        const next = replaced(text, find, replacement, matchCase);
-        if (next === text) return false;
-        const at = current(), layout = host.layout(at, r);
-        if (layout === null) return false;
-        await host.rpc.call("sheet_set", { sheet: at, inputs: [{ row: r, column: c, value: next }], layout });
+        // The server does it, as for all of them: what a cell shows is not always what is typed in it (a date).
+        const n = await host.rpc.call("sheet_replace", { sheet: current(), search, replacement, area: { row: r, column: c, rows: 1, columns: 1 } });
         await host.refresh();
-        return true;
+        if (n > 0) return true;
+        const formula = !search.formulas && host.editText(r, c).startsWith("=");
+        return `${columnLetter(c)}${r + 1} was left as it is: ${formula ? "it holds a formula" : "the new text does not fit what the cell holds"}.`;
       },
     },
   };

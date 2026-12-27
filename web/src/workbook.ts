@@ -832,6 +832,7 @@ export class WorkbookScreen {
     this.findBar = new FindBar({
       closed: () => this.grid.focus(),
       outline: (area) => this.grid.setScope(area && rangeOf(area)),
+      rowsThere: () => this.rearranged,
       undoStep: () => this.undoLog.next(),
       undo: async (step) => {
         this.flipped = ++this.flips;
@@ -5719,7 +5720,6 @@ export class WorkbookScreen {
       openSheet: async (index) => { await this.chooseSheet(index); },
       refresh: () => this.refreshSheet(),
       editText: (r, c) => this.model.editText(r, c),
-      layout: (index, r) => this.shownLayout(index, r, r),
       write: (r, c, value) => this.commitEdits([{ r, c, value }]),
       refusal: (area) => readOnly(this.role) ? "You can only view this workbook, so nothing can be replaced." : area?.readOnly ? this.connectedNote(area) : null,
     };

@@ -272,6 +272,9 @@ review did not cover the whole code.
 - *Split text to columns* of a date such as `4 Jan 2027`: the `4` is a plain number, and not a date of 1900.
 - Date formats that begin with a language, such as `[$-809]dd/mm/yyyy`, show the date and no error.
 - *Replace all* could use an earlier preview. It now uses what the fields say.
+- *Replace* for one cell follows the same rules as *Replace all*, and says so when it leaves a cell as it is. The
+  preview and the message at the end also tell how many matches stay.
+- A date that is copied together with a Table keeps its day. Day and month could change places.
 - **Undo never skips a change that cannot be undone.** After a delete of more than 1,000,000 rows, an
   import or a deleted table, Undo took back an older change instead, without a word. Now it says why
   the latest change cannot be undone, and changes nothing. Older changes can still be undone from

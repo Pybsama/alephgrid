@@ -48,6 +48,58 @@ test.describe("find and replace in a selection", () => {
     expect(await column(0, 0, 6)).toEqual(["East", "West", "East", "East", "North", "East"]);
   });
 
+  test("a count of what will change names the matches that stay, and Replace says which cell it left", async ({ page }) => {
+    const { column } = await setUp(page, [["12"], ["=A1+0"], ["x12"]]);
+    await page.keyboard.press("ControlOrMeta+Shift+h");
+    const bar = page.locator(".find-bar");
+    await bar.getByRole("searchbox", { name: "Find" }).fill("12");
+    await bar.getByRole("textbox", { name: "Replace with" }).fill("13");
+    await goToCell(page, "A2");
+    await bar.getByRole("button", { name: "Preview" }).click();
+    await expect(bar.getByRole("status")).toHaveText("2 of 3 matches will change");
+    await goToCell(page, "A2");
+    await bar.getByRole("button", { name: "Replace", exact: true }).click();
+    await expect(page.locator(".toast")).toContainText("A2 was left as it is: it holds a formula.");
+    await expect(page.locator(".cell-ref")).toHaveText("A3");
+    expect(await column(0, 0, 3)).toEqual(["12", "12", "x12"]);
+    await bar.getByRole("button", { name: "Replace all" }).click();
+    await expect(page.getByText("Replaced 2 cells; 1 match was left as it is.")).toBeVisible();
+    await expect.poll(() => column(0, 0, 3)).toEqual(["13", "13", "x13"]);
+  });
+
+  test("Replace asks the server for one cell, and says so when that cell stays as it is", async ({ page }) => {
+    const asked: Record<string, unknown>[] = [];
+    let none = false;
+    await page.routeWebSocket(/\/ws\//, (client) => {
+      const srv = client.connectToServer();
+      client.onMessage((m) => {
+        const call = JSON.parse(String(m));
+        if (call.op === "sheet_replace") {
+          asked.push(call);
+          // As a server answers that finds no date for the new text.
+          if (none) { call.search.text = "nowhere to be found"; srv.send(JSON.stringify(call)); return; }
+        }
+        srv.send(m);
+      });
+      srv.onMessage((m) => client.send(m));
+    });
+    const { column } = await setUp(page, [["a1"], ["b1"], ["c1"]]);
+    await page.keyboard.press("ControlOrMeta+Shift+h");
+    const bar = page.locator(".find-bar"), one = bar.getByRole("button", { name: "Replace", exact: true });
+    await bar.getByRole("searchbox", { name: "Find" }).fill("1");
+    await bar.getByRole("textbox", { name: "Replace with" }).fill("2");
+    await goToCell(page, "A1");
+    await one.click();
+    await expect.poll(() => column(0, 0, 3)).toEqual(["a2", "b1", "c1"]);
+    expect(asked.map((x) => x.area)).toEqual([{ row: 0, column: 0, rows: 1, columns: 1 }]);
+    await expect(page.locator(".cell-ref")).toHaveText("A2");
+    none = true;
+    await one.click();
+    await expect(page.locator(".toast")).toContainText("A2 was left as it is: the new text does not fit what the cell holds.");
+    await expect(page.locator(".cell-ref")).toHaveText("A3");
+    expect(await column(0, 0, 3)).toEqual(["a2", "b1", "c1"]);
+  });
+
   test("the steps and Replace stay in the selection, and the whole sheet is one choice away", async ({ page }) => {
     const { column } = await setUp(page, rows);
     await goToCell(page, "A2:A4");
