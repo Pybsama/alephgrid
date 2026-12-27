@@ -6,7 +6,7 @@
 // `data-sheets-value` / `data-sheets-numberformat` JSON attributes.
 
 import { expect, test, type Page } from "@playwright/test";
-import { Server, filterBy, type WsClient } from "./server";
+import { Server, filterBy, goToCell, type WsClient } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -122,6 +122,25 @@ test("a filtered range copies and pastes only the rows it shows (Mod+A, Mod+C)",
   await expect(page.locator(".grid-note")).toContainText("Nothing was moved: the cut cells include hidden rows or columns");
   expect((await cells(ws, 0, 1, 7)).content(0, 6)).toBe("");
   expect((await cells(ws, 0, 5, 2)).content(2, 0), "the hidden row stays where it was").toBe("y");
+  ws.close();
+});
+
+test("dates copied together with a Table keep their day, their time and their format", async ({ page }) => {
+  await recordClipboard(page);
+  const wb = await server.createWorkbook("Dates beside"), ws = await server.connect(wb);
+  await ws.call("create_table_from_query", { name: "t", sql: "SELECT i AS n FROM range(2) r(i) ORDER BY i" });
+  await ws.call("sheet_set", { sheet: 0, inputs: [{ row: 1, column: 2, value: "2027-01-04" }, { row: 2, column: 2, value: "2027-01-04 15:30:20" }, { row: 1, column: 8, value: "=TEXT(G2,\"yyyy-mm-dd\")" }, { row: 2, column: 8, value: "=TEXT(G3,\"yyyy-mm-dd hh:mm:ss\")" }] });
+  await ws.call("sheet_style", { sheet: 0, area: { row: 1, column: 2, rows: 2, columns: 1 }, style: { num_fmt: "d/m/yy" } });
+  await page.goto(`${server.url}/w/${wb}`);
+  await goToCell(page, "A2:C3");
+  await page.keyboard.press("ControlOrMeta+c");
+  await expect.poll(() => copied(page)).toContain("4/1/27");
+  await goToCell(page, "E2");
+  await paste(page, await copied(page), await copiedHtml(page));
+  await expect.poll(async () => {
+    const { rows } = await ws.call("sheet_fetch", { sheet: 0, row_start: 1, row_count: 2, column_count: 9 });
+    return rows.map((r) => [r[6]?.[0], r[8]?.[0]]);
+  }).toEqual([["4/1/27", "2027-01-04"], ["4/1/27", "2027-01-04 15:30:20"]]);
   ws.close();
 });
 

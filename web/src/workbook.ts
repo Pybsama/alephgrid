@@ -193,7 +193,9 @@ const writtenLike = (shown: string, n: number): string => {
   return `${v < 0 ? "-" : ""}${money}${text}${percent ? "%" : ""}`;
 };
 
-const dateFormat = (code: string | undefined): boolean => /[ymdhs]/i.test((code ?? "").replace(/"[^"]*"|\[[^\]]*\]|\\./g, ""));
+/** A number format without its quoted text, colours and languages. */
+const bare = (code: string | undefined): string => (code ?? "").replace(/"[^"]*"|\[[^\]]*\]|\\./g, "");
+const dateFormat = (code: string | undefined): boolean => /[ymdhs]/i.test(bare(code));
 
 /** The day a spreadsheet's serial number stands for, with its time when it has one. */
 const serialDay = (v: CellValue | undefined): string | undefined => {
@@ -204,11 +206,15 @@ const serialDay = (v: CellValue | undefined): string | undefined => {
 /** A date from the server, short: midnight goes without its time. */
 const dayText = (v: CellValue | undefined): string => (v === null || v === undefined ? "–" : String(v).replace("T", " ").replace(/\.\d+$/, "").replace(/ 00:00:00$/, ""));
 
-/** What a copied cell pastes as in a Table: its value; a date (a number with a date format) as shown. */
+/** What a copied cell pastes as in a Table: its value; a date (a number with a date format) in the one
+ *  order that is read the same everywhere, with its format, and a time without a day as shown. */
 function pastedValue(c: OutCell): PastedCell {
   if (c.kind === "text") return { value: c.display, text: true };
-  const dated = dateFormat(c.style?.num_fmt);
-  return { value: c.kind === "number" && !dated ? String(c.number) : c.display };
+  const code = c.style?.num_fmt;
+  if (c.kind !== "number") return { value: c.display };
+  if (!dateFormat(code)) return { value: String(c.number) };
+  const day = c.number !== undefined && c.number >= 1 && /[yd]/i.test(bare(code)) ? serialDay(c.number) : undefined;
+  return { value: day ? dayText(day) : c.display, style: { num_fmt: code } };
 }
 
 /** What a dialog says about undo: the log keeps a step of up to 64 MB of cells. */
