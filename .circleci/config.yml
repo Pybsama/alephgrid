@@ -226,8 +226,11 @@ jobs:
           name: Test gate (skips listed with a reason, required suites present; tools/test_gate.py)
           command: python3 tools/test_gate.py
 
+  # Each browser's journeys run as two halves on two machines (CircleCI parallelism, Playwright
+  # --shard): one machine needs close to the one-hour job limit for all of them.
   e2e:
     executor: vm
+    parallelism: 2
     parameters:
       browser:
         type: enum
@@ -249,7 +252,7 @@ jobs:
           working_directory: web
           command: |
             chmod +x ../target/debug/alephgrid
-            npx playwright test --reporter=list,junit
+            npx playwright test --reporter=list,junit --shard="$((CIRCLE_NODE_INDEX + 1))/$CIRCLE_NODE_TOTAL"
           no_output_timeout: 30m
           environment:
             E2E_BROWSER: << parameters.browser >>

@@ -21,6 +21,8 @@ printed in the log, scratch workbooks on a RAM disk, since each case opens a wor
 file I/O sets the pace), `long-fuzz` and `long-server` (every
 `alephgrid-server` test once on each of five machines). Together they need well over an hour,
 which one job could not hold (the first nightly run, 7 November, timed out that way).
+Each browser's journeys run as two halves on two machines for the same reason (Playwright
+`--shard`): on one machine they came close to the one-hour job limit.
 
 The configuration is [.circleci/config.yml](../.circleci/config.yml). After the web build, one job compiles
 everything (`rust-build`); the Rust tests (run with `--no-fail-fast`, so one run reports every failure),
