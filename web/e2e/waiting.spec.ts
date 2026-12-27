@@ -2,7 +2,7 @@
 // before its answer ends as if they had waited for it, or it is said what was not entered.
 //
 // Every case is done twice, side by side: with a pause after the command, and with its answer on its way.
-// CI runs a part of the matrix; WAITING=all runs all of it.
+// CI runs the cases that are named in PART; WAITING=all runs all of them.
 
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import { Server, goToCell, menuCommand, menuItem, type WsClient } from "./server";
@@ -12,7 +12,49 @@ const server = new Server();
 test.beforeAll(async () => server.start());
 test.afterAll(async () => server.dispose());
 
-const ALL = process.env.WAITING === "all";
+const ALL = process.env.WAITING === "all", CHROMIUM = (process.env.E2E_BROWSER ?? "chromium") === "chromium";
+/** What CI runs: a job there has a time limit. In the other browsers what they do in their own way: keys
+ *  in a text, a paste, a press, and what is said when a command was refused. */
+const PART = new Set([
+  "Insert row above, then Home in a word: as after waiting",
+  "Insert row above, then four words, each with other keys: as after waiting",
+  "Insert row above, then a paste, then a word over it: as after waiting",
+  "a table's sort in the toolbar, then two words: as after waiting",
+  "Insert row above, then a double press on another cell and a word: in the record that was seen",
+  "a table's sort in the toolbar, then a press on another cell and a word: in the record that was seen",
+  "a dialog that moves cells is gone at once, and says why when it was refused",
+  ...(CHROMIUM ? [
+    "Insert row above, then two words: as after waiting",
+    "Insert row above, then a word, then Undo in the toolbar: as after waiting",
+    "Insert row above, then a word, the command again and a word: as after waiting",
+    "Insert row above, then four words at 120 ms a key: as after waiting",
+    "Insert table rows above, then two words: as after waiting",
+    "Insert table rows above, then a word, then Sort in the toolbar: as after waiting",
+    "Insert table rows above, then a paste, then a word over it: as after waiting",
+    "Delete row, then two words: as after waiting",
+    "Sort Z to A in the toolbar, then two words: as after waiting",
+    "Subtotals…, then two words: as after waiting",
+    "Fold in the command palette, then two words: as after waiting",
+    "a filter by value, then two words: as after waiting",
+    "Undo of an insert, then two words: as after waiting",
+    "a filter at the column's name, then two words: as after waiting",
+    "Insert row above, then a press on another cell and a word: in the record that was seen",
+    "Undo of an insert, then a press on another cell and a word: in the record that was seen",
+    "Undo of an insert, then a double press on another cell and a word: in the record that was seen",
+    "somebody else inserts a row above of a sheet before ours arrives: the words that wait are entered nowhere, and named",
+    "somebody else deletes the row above of a sheet before our answer is here: the words that wait are entered nowhere, and named",
+    "somebody else deletes the row above of a table before our answer is here: the words that wait are entered nowhere, and named",
+    "after x5 is filtered out with B3 selected, the words go to rows that are shown",
+    "after a sort in the filter with one cell selected, it is still the one that is selected",
+    "that keys wait is shown with their text and told once, and a right click on a row that moved opens no menu",
+    "a right click while a filter is being made opens the menu of a column that stays, and none for another record",
+  ] : []),
+]);
+const left = new Set(PART);
+function check(title: string, body: (o: { context: BrowserContext }) => Promise<void>): void {
+  left.delete(title);
+  if (ALL || PART.has(title)) test(title, async ({ context }) => body({ context }));
+}
 /** The cells of the sheet and the selection. */
 type State = { cells: (string | null)[][]; at: string };
 type Late = { ms: number; out: boolean };
@@ -75,6 +117,13 @@ const pick = async (page: Page, name: RegExp) => (await menuItem(page, name)).fi
 const word = async (page: Page, text: string) => { await page.keyboard.type(text); await page.keyboard.press("Enter"); };
 const press = async (page: Page, ...keys: string[]) => { for (const k of keys) await page.keyboard.press(k); };
 const palette = async (page: Page, name: string) => { await press(page, "ControlOrMeta+Shift+k"); await page.getByRole("dialog", { name: "Commands" }).getByRole("combobox").fill(name); await press(page, "Enter"); };
+/** Text from another app, pasted into the cells. */
+const paste = (page: Page, text: string) => page.evaluate((text) => {
+  const event = new Event("paste", { bubbles: true, cancelable: true }), clipboardData = new DataTransfer();
+  clipboardData.setData("text/plain", text);
+  Object.defineProperty(event, "clipboardData", { value: clipboardData });
+  document.querySelector(".grid-host")!.dispatchEvent(event);
+}, text);
 /** A dialog's button, pressed. It opens before anything is late. */
 const confirm = (page: Page, dialog: string, name: string) => page.getByRole("dialog", { name: dialog, exact: true }).getByRole("button", { name, exact: true });
 const box = async (page: Page, r: number, c: number): Promise<[number, number]> => {
@@ -137,6 +186,9 @@ const NEXT: Record<string, Next> = {
   "a word, then Sort in the toolbar": { words: ["aaa"], go: async (page) => { await word(page, "aaa"); await tool(page, "Sort").click(); await pick(page, /^(city: )?.*A (to|→) Z/); } },
   "a word, the command again and a word": { words: ["aaa", "bbb"], go: async (page, again) => { await word(page, "aaa"); await again(); await word(page, "bbb"); } },
   "four words at 120 ms a key": { words: ["w1", "w2", "w3", "w4"], go: async (page) => { for (const w of ["w1", "w2", "w3", "w4"]) { await page.keyboard.type(w, { delay: 120 }); await page.keyboard.press("Enter"); await page.waitForTimeout(120); } } },
+  "a paste, then a word over it": { words: ["ab"], go: async (page) => { await paste(page, "pasted"); await word(page, "ab"); } },
+  "a paste of two cells, then a word over the first": { words: ["ab"], go: async (page) => { await paste(page, "p1\np2"); await word(page, "ab"); } },
+  "a word, then a paste": { words: ["ab", "pasted"], go: async (page) => { await word(page, "ab"); await paste(page, "pasted"); } },
   "an arrow, then a word": { words: ["aaa"], go: async (page) => { await press(page, "ArrowDown", "ArrowRight"); await word(page, "aaa"); } },
 };
 
@@ -166,14 +218,21 @@ async function atRest(l: Look): Promise<State> {
   return l.state();
 }
 
+/** Nothing came or went for a while: the command is done. */
+async function done(l: Look): Promise<void> {
+  const end = Date.now() + 15_000;
+  await l.page.waitForTimeout(300);
+  while (Date.now() < end && Date.now() - l.line.at < 800) await l.page.waitForTimeout(50);
+}
+
 async function run(l: Look, command: Command, next: Next, late: Late | null): Promise<{ base: State; end: State }> {
   const again = async () => { if (!command.once) await command.ready?.(l); await command.go(l.page, l); };
   await command.ready?.(l);
   if (late) lateness(l, late);
   await command.go(l.page, l);
-  if (!late) await l.page.waitForTimeout(2500);
+  if (!late) await done(l);
   const base = await l.state();
-  await next.go(l.page, async () => { await again(); if (!late) await l.page.waitForTimeout(2500); });
+  await next.go(l.page, async () => { await again(); if (!late) await done(l); });
   return { base, end: await (late ? l.state() : atRest(l)) };
 }
 
@@ -199,21 +258,15 @@ async function compare(context: BrowserContext, command: Command, next: Next, la
 const LATES: Late[] = ALL ? [{ ms: 0, out: false }, { ms: 150, out: false }, { ms: 150, out: true }, { ms: 600, out: false }, { ms: 600, out: true }] : [{ ms: 150, out: false }, { ms: 400, out: true }];
 
 for (const [what, command] of Object.entries(COMMANDS)) for (const [then, next] of Object.entries(NEXT)) {
-  // Every command with two words, and every next step after one command of a sheet and one of a table:
-  // the editing keys in one go. About 9 minutes with one worker.
-  const alone = /^(ArrowLeft|Alt|Mod\+A|Shift)/.test(then);
-  const inCI = then === "two words" || (what === "Insert row above" && !alone) || (what === "Insert table rows above" && /again|toolbar/.test(then)) || (/^Fold/.test(what) && /120 ms/.test(then));
   // The value that is filtered out is not in the list a second time.
   if (/^a filter/.test(what) && /again/.test(then)) continue;
-  if (!ALL && !inCI) continue;
-  test(`${what}, then ${then}: as after waiting`, async ({ context }) => { await compare(context, command, next, ALL || what === "Insert row above" ? LATES : LATES.slice(0, 1)); });
+  check(`${what}, then ${then}: as after waiting`, async ({ context }) => { await compare(context, command, next, ALL || (what === "Insert row above" && then === "two words") ? LATES : LATES.slice(0, 1)); });
 }
 
 /** The value that a press at row `r` of column B shows, and the word typed after it. */
 for (const [what, command] of Object.entries(COMMANDS)) for (const clicks of [1, 2]) {
-  if (!ALL && !["Insert row above", "Insert table rows above", "Subtotals…", "Undo of an insert", "a table's sort in the toolbar"].includes(what)) continue;
-  test(`${what}, then ${clicks === 1 ? "a press" : "a double press"} on another cell and a word: in the record that was seen`, async ({ context }) => {
-    for (const [late, gap] of [[{ ms: 0, out: false }, 0], [{ ms: 150, out: false }, 0], [{ ms: 400, out: true }, 50], ...(ALL ? [[{ ms: 400, out: false }, 300]] as [Late, number][] : [])] as [Late, number][]) {
+  check(`${what}, then ${clicks === 1 ? "a press" : "a double press"} on another cell and a word: in the record that was seen`, async ({ context }) => {
+    for (const [late, gap] of [[{ ms: 150, out: false }, 0], ...(ALL || CHROMIUM ? [[{ ms: 400, out: true }, 50]] as [Late, number][] : []), ...(ALL ? [[{ ms: 0, out: false }, 0]] as [Late, number][] : []), ...(ALL ? [[{ ms: 400, out: false }, 300]] as [Late, number][] : [])] as [Late, number][]) {
       const l = await look(context, !!command.table), { page } = l;
       await page.bringToFront();
       await command.ready?.(l);
@@ -251,7 +304,7 @@ for (const [what, command] of Object.entries(COMMANDS)) for (const clicks of [1,
 // What waits is for cells that are not there as the person thinks: it is entered nowhere, and that is said.
 for (const table of [false, true]) for (const way of ["inserts a row above", "deletes the row above"]) for (const when of ["before ours arrives", "before our answer is here"]) {
   if (table && /inserts/.test(way)) continue;
-  test(`somebody else ${way} of a ${table ? "table" : "sheet"} ${when}: the words that wait are entered nowhere, and named`, async ({ context }) => {
+  check(`somebody else ${way} of a ${table ? "table" : "sheet"} ${when}: the words that wait are entered nowhere, and named`, async ({ context }) => {
     const l = await look(context, table), { page, ws, line } = l, op = table ? "insert_rows" : "sheet_insert_rows";
     let once = true;
     const change = async (sent: string) => {
@@ -282,7 +335,7 @@ for (const table of [false, true]) for (const way of ["inserts a row above", "de
 }
 
 for (const [out, on, one, two] of [["x5", "B3", "B4", "B5"], ["x5", "B2", "B2", "B4"], ["x2", "B6", "B7", "B8"]] as const)
-  test(`after ${out} is filtered out with ${on} selected, the words go to rows that are shown`, async ({ context }) => {
+  check(`after ${out} is filtered out with ${on} selected, the words go to rows that are shown`, async ({ context }) => {
     for (const late of [{ ms: 0, out: false }, { ms: 150, out: true }]) {
       const l = await look(context, false), { page } = l;
       await goToCell(page, on);
@@ -302,7 +355,7 @@ for (const [out, on, one, two] of [["x5", "B3", "B4", "B5"], ["x5", "B2", "B2", 
     }
   });
 
-test("after a sort in the filter with one cell selected, it is still the one that is selected", async ({ context }) => {
+check("after a sort in the filter with one cell selected, it is still the one that is selected", async ({ context }) => {
   const l = await look(context, false), { page } = l;
   await COMMANDS["a sort in the filter"].ready!(l);
   await COMMANDS["a sort in the filter"].go(page, l);
@@ -315,7 +368,7 @@ test("after a sort in the filter with one cell selected, it is still the one tha
   await l.close();
 });
 
-test("that keys wait is shown with their text and told once, and a right click on a row that moved opens no menu", async ({ context }) => {
+check("that keys wait is shown with their text and told once, and a right click on a row that moved opens no menu", async ({ context }) => {
   const l = await look(context, false), { page, line } = l;
   line.ms = 1500;
   await page.evaluate(() => {
@@ -341,7 +394,7 @@ test("that keys wait is shown with their text and told once, and a right click o
   await l.close();
 });
 
-test("a right click while a filter is being made opens the menu of a column that stays, and none for another record", async ({ context }) => {
+check("a right click while a filter is being made opens the menu of a column that stays, and none for another record", async ({ context }) => {
   for (const [r, c] of [[-1, 0], [1, 1]]) {
     const l = await look(context, true), { page, line } = l;
     await COMMANDS["a filter at the column's name"].ready!(l);
@@ -356,7 +409,7 @@ test("a right click while a filter is being made opens the menu of a column that
   }
 });
 
-test("a dialog that moves cells is gone at once, and says why when it was refused", async ({ context }) => {
+check("a dialog that moves cells is gone at once, and says why when it was refused", async ({ context }) => {
   const l = await look(context, false), { page, ws, line } = l;
   await COMMANDS["Insert cells…"].ready!(l);
   let once = true;
@@ -370,3 +423,5 @@ test("a dialog that moves cells is gone at once, and says why when it was refuse
   expect(said).toMatch(/“aaa” was not entered/);
   await l.close();
 });
+
+if (left.size) throw new Error(`PART names cases that are not there: ${[...left].join("; ")}`);
