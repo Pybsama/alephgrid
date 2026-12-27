@@ -140,9 +140,10 @@ test("a filtered table copies only the rows it shows", async ({ page }) => {
 });
 
 // A filter is first seen through its event, and its own reply refreshes the sheet once more. The
-// selection made before either arrives belongs to the person: nothing may pull it back.
-for (const [when, eventsToo, first] of [["the rows are shown but the filter's reply is late", false, "A2:B3"], ["nothing of the filter has arrived yet", true, "A2:B5"]] as const) {
-  test(`a selection made while a filter runs stays: ${when}`, async ({ page }) => {
+// selection made before either arrives belongs to the person: nothing may pull it back. One made with the
+// pointer is there at once. One made with the keys is made in the rows as they are then.
+for (const [when, eventsToo] of [["the rows are shown but the filter's reply is late", false], ["nothing of the filter has arrived yet", true]] as const) for (const how of ["pointer", "keys"]) {
+  test(`a selection made with the ${how} while a filter runs stays: ${when}`, async ({ page }) => {
     await recordClipboard(page);
     const wb = await server.createWorkbook("Late filter");
     await server.api(`/api/workbooks/${wb}/import?filename=people.csv`, { method: "POST", body: "name,amount\nAda,10\nLinus,-3\nGrace,7\nKen,-1\n" });
@@ -167,15 +168,22 @@ for (const [when, eventsToo, first] of [["the rows are shown but the filter's re
     if (!eventsToo) await expect(page.locator(".footer")).toContainText("2 of 4 rows");
     await expect.poll(() => late.length).toBeGreaterThan(0);
     await page.locator(".grid-host").focus();
-    await page.keyboard.press("ControlOrMeta+a");
-    await expect(page.locator(".cell-ref")).toHaveText(first);
+    if (how === "keys") await page.keyboard.press("ControlOrMeta+a");
+    else {
+      const b = (await page.locator(".grid-host").boundingBox())!;
+      await page.mouse.move(b.x + 90, b.y + 60);
+      await page.mouse.down();
+      await page.mouse.move(b.x + 194, b.y + 84, { steps: 4 });
+      await page.mouse.up();
+      await expect(page.locator(".cell-ref")).toHaveText("A2:B3");
+    }
     await expect(page.locator(".busy")).toHaveText("Filtering…");
     released = true;
     for (const send of late) send();
     // The filter is done, and with it everything it does to the selection.
     await expect(page.locator(".busy")).toBeHidden();
     await expect(page.locator(".footer")).toContainText("2 of 4 rows");
-    await expect(page.locator(".cell-ref")).toHaveText(first);
+    await expect(page.locator(".cell-ref")).toHaveText("A2:B3");
     await page.keyboard.press("ControlOrMeta+c");
     await expect.poll(() => copied(page)).toBe("Ada\t10\nGrace\t7");
   });
