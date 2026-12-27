@@ -127,6 +127,10 @@ import { restoreVersion, saveVersion, versionsDialog } from "./versions";
 const SHEET_NAME_MAX = 31;
 const MAX_COPY_CELLS = 100_000;
 const ROWS_MOVED = "The rows changed while you were working; they are being refreshed. Try again in a moment.";
+/** Not every browser sends a pointerup for every press. */
+const TAB_ENDS = ["pointerup", "pointercancel", "dragend", "mouseup", "click"];
+/** Steps whose Undo and Redo leave every cell in its place. */
+const STAYS = /^(edit|fill|paste|clear cells|format|clear format|replace)$/i;
 const MOVED = "rows, columns or cells of the sheet were added, deleted or moved before it was saved.";
 /** Cells of a table by row and column name, with the record each one belongs to. */
 type ShownCells = Map<string, { record: number; value: CellValue }>;
@@ -2682,24 +2686,23 @@ export class WorkbookScreen {
     // The second press of a double click can come before the first one is over: it holds on.
     clearTimeout(this.tabFree);
     this.tabHeld = true;
-    // Not every browser sends a pointerup for every press.
-    const ends = ["pointerup", "pointercancel", "dragend", "mouseup", "click"];
-    const free = (e: Event) => {
-      // The pointer is given to the drag: the tab stays until that is over.
-      if (this.tabDragged && e.type !== "dragend") return;
-      this.tabDragged = false;
-      for (const end of ends) window.removeEventListener(end, free, true);
-      if (this.tabOpened >= 0 && this.tabsEl.contains(document.activeElement)) this.toCells();
-      // The click comes right after the pointer goes up.
-      this.tabFree = window.setTimeout(() => {
-        this.tabHeld = false;
-        if (this.tabsOld) this.renderTabs();
-        this.keepKeyboard();
-        if (!this.tabsEl.contains(document.activeElement)) this.tabKeys = false;
-      });
-    };
-    for (const end of ends) window.addEventListener(end, free, true);
+    for (const end of TAB_ENDS) window.addEventListener(end, this.freeTabs, true);
   }
+  private freeTabs = (e: Event): void => {
+    // The pointer is given to the drag: the tab stays until that is over.
+    if (this.tabDragged && e.type !== "dragend") return;
+    this.tabDragged = false;
+    for (const end of TAB_ENDS) window.removeEventListener(end, this.freeTabs, true);
+    if (this.tabOpened >= 0 && this.tabsEl.contains(document.activeElement)) this.toCells();
+    // The click comes right after the pointer goes up.
+    clearTimeout(this.tabFree);
+    this.tabFree = window.setTimeout(() => {
+      this.tabHeld = false;
+      if (this.tabsOld) this.renderTabs();
+      this.keepKeyboard();
+      if (!this.tabsEl.contains(document.activeElement)) this.tabKeys = false;
+    });
+  };
   private tabDragged = false;
 
   private renderTabs(): void {
@@ -2781,8 +2784,9 @@ export class WorkbookScreen {
   /** The pointer goes down on a sheet's tab: the sheet opens with the press, so that a key pressed
    *  before the pointer is up again is for that sheet, and not for the cell just left. */
   private tabDown(s: SheetInfo, e: MouseEvent): void {
-    // After a drag a browser may send the next press without a pointerdown.
-    if (!this.tabHeld) this.holdTabs();
+    // After a drag a browser may send the next press without a pointerdown. The one before it may not be
+    // over yet: the row of tabs is not drawn again under this one.
+    this.holdTabs();
     this.tabPresses = e.detail;
     this.tabOpened = -1;
     this.tabKeys = false;
