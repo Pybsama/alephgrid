@@ -1914,8 +1914,8 @@ export class Grid {
   private keeps(e: KeyboardEvent): boolean {
     if (!this.holds.size || this.editing || ["Shift", "Control", "Meta", "Alt", "AltGraph", "CapsLock"].includes(e.key)) return false;
     const mod = (e.metaKey || e.ctrlKey) && !prints(e);
-    // Pasting has an event of its own.
-    if (mod && !e.shiftKey && /^[vrtwnql]$/i.test(e.key)) return false;
+    // Pasting has an event of its own; the others are the browser's. Mod+R fills right, as Ctrl+T makes a table.
+    if (mod && !e.shiftKey && (/^[vwnql]$/i.test(e.key) || (e.metaKey && /^t$/i.test(e.key)))) return false;
     if (this.kept.length) return true;
     if (e.key === "Tab") return e.shiftKey ? this.active.c > 0 : this.active.c < this.widths.length - 1;
     return e.key !== "Escape" && !/^F([13-9]|1[12])$/.test(e.key) && !(mod && !e.shiftKey && /^[fghops/]$/i.test(e.key));
