@@ -419,9 +419,11 @@ review did not cover the whole code.
   such as an undo inside the word.
 - A press on a cell, a drag, a double click, a right click and a click in the formula bar wait too while rows are
   being moved. When the rows are there, the cell at that place is selected. If it still shows what you pressed,
-  what you did next follows. If not, nothing you did in the meantime is carried out, nor what you do in the first
-  second after: a message says so, and a word you typed is kept in the note. Before, *Delete*, a paste or
-  *Delete row* could act on another row that had moved there.
+  what you did next follows, also in a row or column that you have just put in. If not, nothing you did in the
+  meantime is carried out, nor what you do in the first second after. The first key that is given up is told at
+  once, and a word you typed is kept in the note. From then on all is given up, until you click a cell, press
+  Escape or use a button of the message. Before, *Delete*, a paste or *Delete row* could act on another row that
+  had moved there.
 - When a word that waits is given up, all of it is, with the letters you still type. The end of the word could be
   entered alone. When a value is refused, what you typed behind it while rows were being moved is not entered.
 - A word typed right after a paste goes over the pasted value, also while rows are being moved. It was lost.

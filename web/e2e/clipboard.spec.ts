@@ -207,6 +207,8 @@ for (const [when, eventsToo] of [["the rows are shown but the filter's reply is 
     if (!made) {
       await expect(page.locator(".toast")).toContainText("The rows or columns moved before the click. Try again.");
       await expect(page.locator(".cell-ref")).toHaveText("B3");
+      // Keys count again a second after the rows were drawn.
+      await page.waitForTimeout(1100);
       await page.keyboard.press("ControlOrMeta+c");
       await expect.poll(() => copied(page)).toBe("7");
       return;

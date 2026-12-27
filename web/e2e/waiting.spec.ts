@@ -40,11 +40,9 @@ const PART = new Set([
   "Insert row above, then a press on another cell and Delete: as after waiting, or nothing and a message",
   "Sort Z to A in the toolbar, then a press on another cell and a word in the bar: as after waiting, or nothing and a message",
   "Sort Z to A in the toolbar, then a press on another cell and a drag over two cells, then Delete: as after waiting, or nothing and a message",
-  "Sort Z to A in the toolbar, then a press on another cell and a paste: as after waiting, or nothing and a message",
   "Insert table rows above, then a press on another cell and Clear contents in the menu bar: as after waiting, or nothing and a message",
   "a table's sort in the toolbar, then a press on another cell and Delete row in the menu of the cell: as after waiting, or nothing and a message",
   "a table's sort in the toolbar, then a press on another cell and a paste: as after waiting, or nothing and a message",
-  "Undo of a value, then a press on another cell and a double press and +x: as after waiting, or nothing and a message",
   "Redo of a value in a table, then a press on another cell and a double press and +x: as after waiting, or nothing and a message",
   "Sort Z to A in the toolbar and a press on a row that moves, then a word after a moment: for the cell that was pressed, which is selected",
   "Sort Z to A in the toolbar and a press on a row that moves, then Mod+C and Mod+V in D9 after a moment: for the cell that was pressed, which is selected",
@@ -66,7 +64,11 @@ const PART = new Set([
   "that keys wait is shown with their text and told once, and a right click on a row that moved opens no menu",
   "a right click while a filter is being made opens the menu of a column that stays, and none for another record",
   "a dialog that moves cells is gone at once, and says why when it was refused",
-  "a press, a drag of the fill handle and one of a column's edge show that they wait",
+  "Insert row above and a press on a row that moves, then “aa”, a pause, “bb”, “cc”: all of it is given up and named, until the person goes on",
+  "a table's sort in the toolbar and a press on a row that moves, then “hello”, a pause, “ world”: all of it is given up and named, until the person goes on",
+  "twelve entries behind a press on a row that moves: the first message comes with the first key",
+  "a row is put in, pressed and filled in at once: it is entered",
+  "Escape behind a press on a row that moves ends it, and says nothing when nothing was typed",
 ]);
 const left = new Set(PART);
 function check(title: string, body: (o: { context: BrowserContext }) => Promise<void>): void {
@@ -303,7 +305,6 @@ for (const [what, command] of Object.entries(COMMANDS)) for (const clicks of [1,
       await word(page, "zz");
       l.line.ms = l.line.out = 0;
       await atRest(l);
-      // The message waits for the end of the word.
       await expect.poll(async () => (await l.state(true)).cells.flat().some((v) => String(v).endsWith("zz")) || /zz/.test(await l.said()), { timeout: 5000 }).toBe(true).catch(() => { /* said below */ });
       const end = await l.state(true), said = await l.said(), all = ["x1", "x2", "x3", "x4", "x5", "oslo", "rome", "bern", "kiev", "lima"].filter((v) => seen.includes(v));
       const missing = (command.table ? ["oslo", "rome", "bern", "kiev", "lima"] : ["x1", "x2", "x3", "x4", "x5"]).filter((v) => !end.cells.flat().includes(v));
@@ -683,7 +684,9 @@ check("that keys wait is shown with their text and told once, and a right click 
   await expect(page.locator(".busy")).toHaveText("What you type is entered when the rows are there: “word”");
   const [x, y] = await box(page, 5, 1);
   await page.mouse.click(x, y, { button: "right" });
-  await expect(page.locator(".toast")).toContainText("The rows or columns moved before the click. Try again.");
+  await expect(page.locator(".cell-ref")).toHaveText("B6");
+  // At once, and not at the end of the moment in which nothing is taken.
+  await expect(page.locator(".toast")).toContainText("The rows or columns moved before the click. Try again.", { timeout: 600 });
   await expect(page.locator(".menu")).toHaveCount(0);
   await expect(page.locator(".busy")).toBeHidden();
   const told = await page.evaluate(() => (window as unknown as { told: string[] }).told);
@@ -692,6 +695,112 @@ check("that keys wait is shown with their text and told once, and a right click 
   // The entry before it ended with the click, as it does when nothing waits.
   expect((await atRest(l)).cells[2][1]).toBe("word");
   await l.close();
+});
+
+// What is given up is given up whole, however long the person stops in it. It is said with the first key.
+const PIECES: Record<string, { go: (page: Page, pause: () => Promise<void>) => Promise<void>; named: string[] }> = {
+  "“hello”, a pause, “ world”": { named: ["hello world"], go: async (page, pause) => { await page.keyboard.type("hello"); await pause(); await word(page, " world"); } },
+  "“12”, a pause, “34”": { named: ["1234"], go: async (page, pause) => { await page.keyboard.type("12"); await pause(); await word(page, "34"); } },
+  "“zz”, a pause, Enter, “yy”": { named: ["zz", "yy"], go: async (page, pause) => { await page.keyboard.type("zz"); await pause(); await press(page, "Enter"); await word(page, "yy"); } },
+  "“aa”, a pause, “bb”, “cc”": { named: ["aa", "bb", "cc"], go: async (page, pause) => { await word(page, "aa"); await pause(); await word(page, "bb"); await pause(); await word(page, "cc"); } },
+};
+const filled = (s: State) => s.cells.map((x) => JSON.stringify(x)).filter((x) => /[a-z0-9]/i.test(x.replaceAll("null", ""))).sort();
+for (const what of Object.keys(MOVERS)) for (const [i, [then, { go, named }]] of Object.entries(PIECES).entries())
+  check(`${what} and a press on a row that moves, then ${then}: all of it is given up and named, until the person goes on`, async ({ context }) => {
+    for (const [n, pause] of (ALL ? [1300, 3000, 6000] : [1300]).entries()) {
+      const l = await look(context, !!MOVERS[what].table), { page } = l, at = `B${rowOf(what) + 1}`, note = page.locator(".entry-refused");
+      await page.bringToFront();
+      await MOVERS[what].ready?.(l);
+      const before = filled(await l.state());
+      l.line.ms = 300;
+      await MOVERS[what].go(page, l);
+      await page.mouse.click(...await box(page, rowOf(what), 1));
+      await expect(ref(page)).toHaveText(at);
+      l.line.ms = 0;
+      await go(page, () => page.waitForTimeout(pause));
+      await expect(note).toContainText("Click a cell or press Escape to go on.");
+      await expect(note).toContainText(`“${named[0]}”`);
+      if (named.length > 1) await expect(page.locator(".toast")).toContainText(`“${named.join(" ")}” was not entered`);
+      expect(filled(await atRest(l)), `${pause} ms: ${await l.said()}`).toEqual(before);
+      await expect(ref(page)).toHaveText(at);
+      const end = ["Escape", "a press", "Correct", "Discard"][(i + n) % 4], other = `B${rowOf(what) + 2}`;
+      if (end === "Escape") await press(page, "Escape");
+      else if (end === "a press") await page.mouse.click(...await box(page, rowOf(what) + 1, 1));
+      else await note.getByRole("button", { name: end }).click();
+      await expect(page.getByText("Click a cell or press Escape to go on.")).toHaveCount(0);
+      const was = await page.locator(".formula-input").inputValue();
+      if (end === "Correct") {
+        await note.getByRole("button", { name: "Put it in the selected cell" }).click();
+        await expect(page.locator(".grid-editor").first()).toHaveValue(named[0]);
+        await press(page, "Enter");
+      } else {
+        await expect(ref(page)).toHaveText(end === "a press" ? other : at);
+        await word(page, "qq");
+      }
+      // A Table that is read again is sorted again: the value took the place of the one that was selected.
+      const now = (await atRest(l)).cells.map((x) => x[1]), typed = end === "Correct" ? named[0] : "qq";
+      if (MOVERS[what].table) { expect(now, end).toContain(typed); expect(now, end).not.toContain(was); } else expect(now[rowOf(what) + (end === "a press" ? 1 : 0)], end).toBe(typed);
+      await l.close();
+    }
+  });
+
+check("twelve entries behind a press on a row that moves: the first message comes with the first key", async ({ context }) => {
+  const l = await look(context, false), { page } = l;
+  const before = filled(await l.state());
+  l.line.ms = 300;
+  await COMMANDS["Insert row above"].go(page, l);
+  await page.mouse.click(...await box(page, 4, 1));
+  await expect(ref(page)).toHaveText("B5");
+  await page.evaluate(() => {
+    const w = window as unknown as { key?: number; told?: number };
+    document.addEventListener("keydown", () => { w.key ??= performance.now(); }, true);
+    new MutationObserver(() => { if (document.querySelector(".entry-refused:not([hidden])")) w.told ??= performance.now(); }).observe(document, { childList: true, subtree: true, attributes: true });
+  });
+  const words = Array.from({ length: 12 }, (_, i) => `w${i + 1}`);
+  for (const w of words) { await page.keyboard.type(w, { delay: 40 }); await press(page, "Enter"); }
+  const after = await page.evaluate(() => { const w = window as unknown as { key: number; told: number }; return w.told - w.key; });
+  expect(after).toBeLessThan(300);
+  await expect(page.locator(".toast")).toContainText(`“${words.join(" ")}” was not entered`);
+  expect(filled(await atRest(l))).toEqual(before);
+  await l.close();
+});
+
+// The row that the person put in is the one they mean.
+check("a row is put in, pressed and filled in at once: it is entered", async ({ context }) => {
+  for (const what of ["Insert row above", "Insert table rows above"]) for (const [ms, gap] of ALL ? [[0, 0], [0, 150], [0, 300], [0, 500], [150, 150], [150, 300], [150, 500], [600, 40]] : [[150, 300], [500, 40]]) {
+    const { table } = COMMANDS[what], l = await look(context, !!table), { page } = l;
+    await page.bringToFront();
+    l.line.ms = ms;
+    await COMMANDS[what].go(page, l);
+    await page.waitForTimeout(gap);
+    await page.mouse.click(...await box(page, 2, 1));
+    await page.keyboard.type("aa");
+    await press(page, "Tab");
+    await word(page, "7");
+    const { cells } = await atRest(l);
+    expect(cells[table ? 1 : 2].slice(1, 3), `${what}, ${ms} ms, ${gap} ms: ${await l.said()}`).toEqual(["aa", "7"]);
+    expect(await l.said()).not.toMatch(/not entered|not saved/i);
+    await l.close();
+  }
+});
+
+check("Escape behind a press on a row that moves ends it, and says nothing when nothing was typed", async ({ context }) => {
+  for (const when of ["after the rows", "before the rows", "after a key"]) {
+    const l = await look(context, false), { page } = l;
+    await page.bringToFront();
+    l.line.ms = 300;
+    await COMMANDS["Insert row above"].go(page, l);
+    await page.mouse.click(...await box(page, 4, 1));
+    if (when === "before the rows") await press(page, "Escape");
+    await expect(ref(page)).toHaveText("B5");
+    if (when === "after a key") await page.keyboard.type("k");
+    if (when === "before the rows") await page.waitForTimeout(1200); else await press(page, "Escape");
+    await word(page, "zz");
+    expect((await atRest(l)).cells[4][1], when).toBe("zz");
+    const said = await l.said();
+    if (when === "after a key") expect(said).toContain("“k”"); else expect(said, when).not.toMatch(/not (entered|saved)/i);
+    await l.close();
+  }
 });
 
 check("a press, a drag of the fill handle and one of a column's edge show that they wait", async ({ context }) => {

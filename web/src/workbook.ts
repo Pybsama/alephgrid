@@ -134,6 +134,7 @@ const STAYS = /^(edit|fill|paste|clear cells|format|clear format|replace)$/i;
 const MOVED = "rows, columns or cells of the sheet were added, deleted or moved before it was saved.";
 /** Cells of a table by row and column name, with the record each one belongs to. */
 type ShownCells = Map<string, { record: number; value: CellValue }>;
+const GO_ON = " Click a cell or press Escape to go on.";
 const KEEPING = "What you type is entered when the rows are there", WAITING = "Waiting for the rows";
 const SHIFTED = "rows or columns were added, deleted or moved while you were typing.";
 const ROW_LOST = "the row typed above it was not saved.";
@@ -984,17 +985,38 @@ export class WorkbookScreen {
         others: (range) => self.changedByOthers(range),
         copying: () => self.copying > 0,
         keeping: (text) => self.keepingKeys(text),
-        notEntered: (entries, commands, why, pressed) => {
+        notEntered: (entries, commands, why, pressed, held = false) => {
+          // What is still given up is added to the same message.
+          const given = this.given ?? {}, how = held ? GO_ON : "";
+          this.given = held ? given : null;
           const text = entries.map((t) => t.trim().replace(/\s+/g, " ")).join(" "), id = self.active?.id;
           if (pressed && entries.length && id !== undefined) {
             // It is kept for the person to enter it, in the cell that they choose.
-            self.keepDraft({ sheet: id, ...pressed }, entries[0], entries[0].length, `Not saved: ${why![0].toLowerCase()}${why!.slice(1)}. The cell shows what is there now.`, false, "moved");
+            const text = entries[0], reason = `Not saved: ${why![0].toLowerCase()}${why!.slice(1)}. The cell shows what is there now.${how}`;
+            const { note } = given;
+            if (!note) {
+              self.keepDraft({ sheet: id, ...pressed }, text, text.length, reason, false, "moved");
+              // In front of older ones: it says how to go on.
+              given.note = self.refusedEntries.pop();
+              if (given.note) self.refusedEntries.unshift(given.note);
+              self.showRefused();
+            } else {
+              Object.assign(note, { shown: text, at: text.length, why: reason });
+              self.showRefused();
+            }
             if (entries.length === 1 && !commands) return;
           }
           const lost = text ? `“${text}” was not entered${commands ? ", and the command after it was not carried out" : ""}` : commands ? "The command after it was not carried out" : "The keys you pressed were not entered";
           // A press alone is nothing that is lost.
           if (why && !text && !commands && !pressed) toast(`${sentence(why)} Try again.`);
-          else toast(why ? `${sentence(why)} ${lost}.${pressed ? " The selected cell shows what is there now." : ""}` : `${text || !commands ? lost : "The command was not carried out"}: the rows or columns were still being moved.`, "error", 15_000);
+          else {
+            const all = `${why ? `${sentence(why)} ${lost}.${pressed ? " The selected cell shows what is there now." : ""}` : `${text || !commands ? lost : "The command was not carried out"}: the rows or columns were still being moved.`}${how}`;
+            if (given.toast?.isConnected) given.toast.querySelector(".toast-text")!.textContent = all;
+            // It stays while what the person does is given up.
+            else if (held || !given.toast) { toast(all, "error", held ? Infinity : 15_000); given.toast = document.querySelector<HTMLElement>(".toasts .toast"); }
+            const { toast: shown } = given;
+            if (!held && shown) window.setTimeout(() => shown.remove(), 30_000);
+          }
         },
         paste: (at, text, html) => self.somewhere(() => self.paste(at, text, html)),
         columnResized: (c, w) => self.columnResized(c, w),
@@ -5128,6 +5150,8 @@ export class WorkbookScreen {
   private pressWaits = (e: MouseEvent): void => {
     if (e.button || !e.isTrusted || !this.grid.holding) return;
     const target = (e.target as Element).closest?.<HTMLElement>("button, input, textarea, select, a, [role=button]");
+    // The person read the message.
+    if (this.grid.givingUp && target?.closest(".toasts, .entry-refused")) { if (e.type === "click") this.grid.goOn(); return; }
     if (!target?.closest(".toolbar, .menubar, .formula-bar, .outline, .toast-action") || target.getAttribute("aria-disabled") === "true") return;
     // Nothing in these acts on the cells, and leaving is one of them.
     if (target.closest(".menubar") && /^(File|Help)$/.test(target.textContent!.trim())) return;
@@ -5152,8 +5176,11 @@ export class WorkbookScreen {
   };
 
   /** A command of the person that adds, removes, hides or orders rows or columns. What is typed before
-   *  its answer and the rows as they are then is kept, and is for the cell that is selected then. */
-  private rearranging<T>(work: () => Promise<T>): Promise<T> {
+   *  its answer and the rows as they are then is kept, and is for the cell that is selected then. `makes`:
+   *  the empty cells that it puts in. */
+  private rearranging<T>(work: () => Promise<T>, makes?: Range): Promise<T> {
+    // Not when another command moves rows too: where they are in the end is not known.
+    this.made = this.grid.still && makes && this.active ? { sheet: this.active.id, ...makes } : null;
     const { active } = this, refused = this.turnedDown + this.rpc.refused.count, others = this.othersMoved, { drops } = this.rpc;
     if (this.grid.still && !this.grid.keeping) this.movedSince = this.heardTo;
     const lay = active && this.lay(active.id, this.grid.active.r);
@@ -5207,8 +5234,16 @@ export class WorkbookScreen {
       return JSON.stringify(out);
     };
     const was = look();
-    return () => was !== null && look() === was;
+    return () => {
+      // The person presses the row or column that they just put in: that is the place they mean.
+      const { made } = this;
+      if (made && on !== "all" && made.sheet === id && this.active?.id === id && range.r0 >= (on === "columns" ? 0 : made.r0) && range.r1 <= made.r1 && range.c0 >= made.c0 && range.c1 <= made.c1 && (on !== "columns" || made.r0 === 0)) return true;
+      return was !== null && look() === was;
+    };
   }
+  private made: ({ sheet: number } & Range) | null = null;
+  /** The message about what is being given up, while that goes on. */
+  private given: { note?: WorkbookScreen["refusedEntries"][number]; toast?: HTMLElement | null } | null = null;
 
   /** The changes that were heard when rows began to move, for what waits since then. */
   private movedSince = 0;
@@ -5772,7 +5807,8 @@ export class WorkbookScreen {
       } catch (e) {
         await this.sheetConflict(e);
       }
-    });
+    }, op === "sheet_insert_rows" ? { r0: params.at, r1: params.at + params.count - 1, c0: 0, c1: Infinity }
+      : op === "sheet_insert_columns" ? { r0: 0, r1: Infinity, c0: params.at, c1: params.at + params.count - 1 } : undefined);
   }
 
   /** Refuse, and say so, when a Table has a column among [c0, c1] (else the selected ones). */
@@ -6956,7 +6992,7 @@ export class WorkbookScreen {
         this.reportConflict(e);
         if ((e as RpcError).code === "conflict") await this.refreshSheet(true);
       }
-    }));
+    }), what === "insert" ? { r0: first, r1: last, c0: area.c0, c1: area.c1 } : undefined);
   }
 
   /** The menu of a Table's records. */
@@ -6980,7 +7016,7 @@ export class WorkbookScreen {
       const generation = this.shownGeneration(area, row, row);
       if (generation === null) return;
       const { view_id, view_rev } = area.info;
-      await this.rearranging(() => this.inTableOrder(() => run(() => this.rpc.call("insert_rows", { view_id, view_rev, ...(generation !== undefined ? { generation } : {}), at: at - 1, count: 1 }))));
+      await this.rearranging(() => this.inTableOrder(() => run(() => this.rpc.call("insert_rows", { view_id, view_rev, ...(generation !== undefined ? { generation } : {}), at: at - 1, count: 1 }))), { r0: at, r1: at, c0: area.c0, c1: area.c1 });
     };
     // The records on screen now, by id: never whatever is at their positions later.
     const remove = () => this.rearranging(() => this.inTableOrder(async () => {

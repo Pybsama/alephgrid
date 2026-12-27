@@ -161,7 +161,7 @@ export interface Began {
 export type PressedOn = "cells" | "columns" | "all";
 
 /** Why what was done after a press is given up. */
-const MOVED_BEFORE = "The rows or columns moved before the click";
+const MOVED_BEFORE = "The rows or columns moved before the click", STILL_MOVED = "The rows or columns were still being moved";
 
 /** A press with the pointer that waits for the rows, with how far the grid was scrolled then. `same`:
  *  whether the place shows what it showed; `drag`: where the pointer went on to, until it was let go (`up`). */
@@ -176,9 +176,11 @@ export interface GridHandlers {
   /** Keys wait for rows that are being moved, with this text in them; null when they do not any more
    *  (see `holdKeys`). */
   keeping?(text: string | null): void;
-  /** What was done meanwhile is given up: `text` is entered nowhere, `commands` are not carried out. */
-  /** `pressed`: the cell for which it was typed, when it was pressed on a place that has something else now. */
-  notEntered?(entries: string[], commands: boolean, why?: string, pressed?: Cell): void;
+  /** What was done meanwhile is given up: `entries` are entered nowhere, `commands` are not carried out.
+   *  `pressed`: the cell for which it was typed, when it was pressed on a place that has something else now.
+   *  `held`: what comes next is given up too, and added to this, until the person says to go on (see
+   *  `goOn`). A call without it after such ones is the last. */
+  notEntered?(entries: string[], commands: boolean, why?: string, pressed?: Cell, held?: boolean): void;
   /** Cells are pressed while rows are being moved: tells later whether they show the same. */
   seen?(range: Range, on: PressedOn): () => boolean;
   /** Whether somebody else changed one of these cells since the rows began to move, and so why nothing is
@@ -487,7 +489,12 @@ export class Grid {
       this.onEditorKey(e);
     }, { signal });
     this.editor.addEventListener("beforeinput", (e) => { if (this.ends) e.preventDefault(); }, { signal });
-    this.editor.addEventListener("mousedown", () => this.handlers.editorPressed?.(), { signal });
+    this.editor.addEventListener("paste", (e) => {
+      if (!this.ends) return;
+      e.preventDefault();
+      this.hold({ text: e.clipboardData?.getData("text/plain") ?? "" });
+    }, { signal });
+    this.editor.addEventListener("mousedown", () => { this.ends?.(); this.handlers.editorPressed?.(); }, { signal });
     this.editor.addEventListener("input", () => { this.placeEditor(); this.handlers.editing?.(this.editor.value); }, { signal });
     this.editor.addEventListener("blur", (e) => {
       // The pointer went down on something else, and is not up yet: see `pointing`.
@@ -1821,6 +1828,7 @@ export class Grid {
 
   /** Another sheet is shown: what waits for a cell of this one has none any more. Returns what was typed. */
   stopWaiting(): string {
+    this.ends?.();
     const typed = this.waiting() ? this.held.map((e) => (e.key.length === 1 && !e.metaKey && !e.ctrlKey ? e.key : "")).join("") : "";
     this.jumping = this.selectingFrom = null;
     this.held = [];
@@ -1919,12 +1927,14 @@ export class Grid {
     if (!this.kept.length) this.keptTimer = window.setTimeout(() => this.giveUp(), 30_000);
     this.kept.push(what);
     this.keptAt = Date.now();
-    if (!this.ends) this.handlers.keeping?.(this.keptText);
+    if (this.ends) this.givesUp?.(); else this.handlers.keeping?.(this.keptText);
   }
 
   /** Whether a key waits: every one that is for the cells. The others are the browser's, or open a
    *  field that takes what is typed next. */
   private keeps(e: KeyboardEvent): boolean {
+    // Escape and F6 lead on from what was given up: to the cells, and to its note.
+    if (this.ends && /^(Escape|F6)$/.test(e.key)) return false;
     if (!this.holds.size || this.editing || ["Shift", "Control", "Meta", "Alt", "AltGraph", "CapsLock"].includes(e.key)) return false;
     const mod = (e.metaKey || e.ctrlKey) && !prints(e);
     // Pasting has an event of its own; the others are the browser's. Mod+R fills right, as Ctrl+T makes a table.
@@ -2148,29 +2158,52 @@ export class Grid {
     for (const x of rest) this.hold(x);
   }
 
-  /** What waits is for no cell that is known, or is not what the person typed. What they still type is
-   *  given up with it, until they stop for a moment, press Escape or press the pointer: the end of an
-   *  entry that is given up must not become an entry of its own. */
+  /** What waits is for no cell that is known, or is not what the person typed. That is said at once. What
+   *  they still do is given up with it: the end of an entry that is given up must not become an entry of
+   *  its own. It ends when they press the pointer on the cells, Escape or a button of the message, or stop
+   *  for a moment. After something was given up behind a press on another place (`pressed`), a pause does
+   *  not end it: the selected cell is not the one they had in mind. */
   giveUp(why?: string, pressed?: { at: Cell; done: boolean }): void {
     if ((!this.kept.length && !pressed) || this.ends) return;
-    const on = {};
+    const on = {}, stays = !!pressed;
+    let told = false, later = 0;
+    const tell = (held: boolean) => { told = this.tellDropped(why, pressed?.at, held) || told; };
     this.holds.add(on);
+    // The first of it at once. The rest is added a few times a second: a screen reader says each change.
+    this.givesUp = () => {
+      if (!told) tell(stays);
+      else later ||= window.setTimeout(() => { later = 0; tell(stays); }, 300);
+    };
     this.ends = () => {
-      this.ends = null;
+      this.ends = this.givesUp = null;
       clearInterval(timer);
-      if (!this.holds.delete(on)) return;
-      if (this.kept.length || !pressed || pressed.done) this.dropKept(why, pressed?.at);
-      else this.handlers.notEntered?.([], false, why);
+      clearTimeout(later);
+      this.holds.delete(on);
+      if (told && (stays || later)) tell(false);
+      this.takeKept();
     };
     // The person sees the rows from now on.
     if (pressed || this.pressesDone()) this.keptAt = Date.now();
     this.handlers.keeping?.(null);
+    if (this.kept.length && this.kept.every((x) => "press" in x)) this.handlers.notEntered?.([], false, why ?? STILL_MOVED);
+    else {
+      tell(stays);
+      if (!told && pressed && !pressed.done) this.handlers.notEntered?.([], false, why);
+    }
     const timer = window.setInterval(() => {
-      const last = this.kept.at(-1);
-      if (!this.holds.has(on) || Date.now() - this.keptAt >= 1000 || (last instanceof KeyboardEvent && last.key === "Escape")) this.ends?.();
+      if (this.disposed || !this.holds.has(on) || (!(told && stays) && Date.now() - this.keptAt >= 1000)) this.ends?.();
     }, 50);
   }
   private ends: (() => void) | null = null;
+  private givesUp: (() => void) | null = null;
+  /** What the person does is being given up (see `giveUp`). */
+  get givingUp(): boolean { return !!this.ends; }
+  /** They saw the message: what they do from now on counts. False when nothing was given up. */
+  goOn(): boolean {
+    const lost = !!this.ends && !!this.kept.length;
+    this.ends?.();
+    return lost;
+  }
 
   /** What waits is given up, but the selection goes where the person pressed: never does it stay on a
    *  cell that they left. */
@@ -2180,18 +2213,26 @@ export class Grid {
     return !!presses.length;
   }
 
-  /** What waits is given up, and that is said. Moving the selection is nothing that is lost. `pressed`:
-   *  the cell that it was typed for. */
+  /** What waits is given up, and that is said. `pressed`: the cell that it was typed for. */
   private dropKept(why?: string, pressed?: Cell): void {
-    if (!this.kept.length) return;
-    const pasted = this.kept.some((x) => "text" in x);
-    const commands = this.kept.some((x) => "command" in x || (x instanceof KeyboardEvent && x.key === "Delete") || (x instanceof KeyboardEvent && !prints(x) && (x.metaKey || x.ctrlKey) && !/^(Arrow|Home|End|Backspace|Delete)/.test(x.key) && x.key.toLowerCase() !== "a"));
-    const moves = this.kept.every((x) => x instanceof KeyboardEvent && /^(Arrow|Page|Home$|End$|Tab$|Escape$)/.test(x.key));
-    const entries = this.entries();
-    const alone = this.kept.every((x) => "press" in x);
+    if (this.kept.length && this.kept.every((x) => "press" in x)) this.handlers.notEntered?.([], false, why ?? STILL_MOVED);
+    else this.tellDropped(why, pressed, false);
     this.takeKept();
-    if (alone) this.handlers.notEntered?.([], false, why ?? "The rows or columns were still being moved");
-    else if (!moves || pressed) this.handlers.notEntered?.(entries, commands, why, pasted ? undefined : pressed);
+  }
+
+  /** Say what is given up; false when that is nothing. Moving the selection is nothing that is lost, but for
+   *  what is typed after it in the cell that was `pressed`. */
+  private tellDropped(why: string | undefined, pressed: Cell | undefined, held: boolean): boolean {
+    const { kept } = this, done = kept.filter((x) => !(x instanceof KeyboardEvent && x.key === "Escape"));
+    const pasted = kept.some((x) => "text" in x);
+    const commands = kept.some((x) => "command" in x || (x instanceof KeyboardEvent && x.key === "Delete") || (x instanceof KeyboardEvent && !prints(x) && (x.metaKey || x.ctrlKey) && !/^(Arrow|Home|End|Backspace|Delete)/.test(x.key) && x.key.toLowerCase() !== "a"));
+    const moves = done.every((x) => x instanceof KeyboardEvent && /^(Arrow|Page|Home$|End$|Tab$)/.test(x.key));
+    const entries = this.entries();
+    // A word with Escape behind it was given up by the person.
+    const cancelled = !entries.length && !commands && !pasted && done.length < kept.length;
+    if (!done.length || cancelled || (moves && !pressed)) return false;
+    this.handlers.notEntered?.(entries, commands, why, pasted ? undefined : pressed, held);
+    return true;
   }
 
   /** Forget what waits; the text in it. */
@@ -2235,6 +2276,7 @@ export class Grid {
 
   /** A key for the cells. */
   onKey(e: KeyboardEvent): void {
+    if (e.key === "Escape" && this.goOn()) { e.preventDefault(); return; }
     if (this.pointing?.left && Date.now() - this.pointing.since < 2000) { e.preventDefault(); return; }
     if (this.keeps(e)) { this.hold(e); e.preventDefault(); return; }
     if (this.waiting() && !["Shift", "Control", "Meta", "Alt"].includes(e.key)) {
