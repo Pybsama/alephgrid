@@ -10,11 +10,12 @@
 <p>
 <a href="https://github.com/alephgrid/alephgrid/stargazers"><img src="https://img.shields.io/github/stars/alephgrid/alephgrid?style=flat-square&labelColor=18181b&color=0a7a53&logo=github&logoColor=fafafa" alt="GitHub stars"></a>
 <a href="https://github.com/alephgrid/alephgrid/releases"><img src="https://img.shields.io/github/v/release/alephgrid/alephgrid?style=flat-square&labelColor=18181b&color=0a7a53" alt="Latest release"></a>
+<a href="https://app.circleci.com/pipelines/github/alephgrid/alephgrid?branch=main"><img src="https://img.shields.io/github/checks-status/alephgrid/alephgrid/main?style=flat-square&labelColor=18181b&label=tests&logo=circleci&logoColor=fafafa" alt="Tests on main, run on CircleCI"></a>
 <a href="https://www.npmjs.com/package/alephgrid"><img src="https://img.shields.io/npm/v/alephgrid?style=flat-square&labelColor=18181b&color=3f3f46&label=npm" alt="npm version"></a>
 <a href="https://pypi.org/project/alephgrid/"><img src="https://img.shields.io/pypi/v/alephgrid?style=flat-square&labelColor=18181b&color=3f3f46&label=pypi" alt="PyPI version"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache--2.0-3f3f46?style=flat-square&labelColor=18181b" alt="Licence: Apache-2.0"></a>
-<a href="https://registry.modelcontextprotocol.io/?q=alephgrid"><img src="https://img.shields.io/badge/MCP_registry-listed-3f3f46?style=flat-square&labelColor=18181b&logo=modelcontextprotocol&logoColor=fafafa" alt="Listed in the MCP registry"></a>
-<a href="https://glama.ai/mcp/servers/alephgrid/alephgrid"><img src="https://img.shields.io/badge/Glama-listed-3f3f46?style=flat-square&labelColor=18181b" alt="Listed on Glama"></a>
+<a href="https://registry.modelcontextprotocol.io/?q=alephgrid"><img src="https://img.shields.io/badge/MCP_registry-listed-0a7a53?style=flat-square&labelColor=18181b&logo=modelcontextprotocol&logoColor=fafafa" alt="Listed in the MCP registry"></a>
+<a href="https://glama.ai/mcp/servers/alephgrid/alephgrid"><img src="https://glama.ai/mcp/servers/alephgrid/alephgrid/badges/score.svg" height="20" alt="Alephgrid MCP server: quality and maintenance score on Glama"></a>
 <img src="https://img.shields.io/badge/built_with-Rust_+_TypeScript-3f3f46?style=flat-square&labelColor=18181b&logo=rust&logoColor=fafafa" alt="Built with Rust and TypeScript">
 </p>
 
