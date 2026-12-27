@@ -1,6 +1,8 @@
 //! Times of day typed into a cell: `14:30` becomes a number that is shown as a time, as a typed
 //! date does. The engine reads dates by itself; times are read here.
 
+use std::borrow::Cow;
+
 use ironcalc::base::formatter::dates::{date_to_serial_number, from_excel_date};
 use ironcalc::base::formatter::format;
 use ironcalc::base::formatter::parser::{ParsePart, Parser, TextToken};
@@ -86,31 +88,60 @@ pub(crate) fn date_in(text: &str, code: &str) -> Option<f64> {
     (value.fract() == 0.0 && value >= 1.0).then_some(value)
 }
 
-/// Whether text begins with a year of four digits or more, as `2027-01-04` does. The database
-/// reads such text; it also has a word for the days before and after all others.
+/// The words the database has for the day before all others and the one after them.
+fn endless(text: &str) -> bool {
+    ["infinity", "-infinity"].iter().any(|w| text.trim().eq_ignore_ascii_case(w))
+}
+
+/// Whether text begins with a year of four digits or more, as `2027-01-04` does, or is one of the
+/// words in [`endless`]. The database reads such text.
 pub(crate) fn year_first(text: &str) -> bool {
     let text = text.trim();
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    digits >= 4 && text[digits..].starts_with(['-', '/']) || ["infinity", "-infinity"].iter().any(|w| text.eq_ignore_ascii_case(w))
+    digits >= 4 && text[digits..].starts_with(['-', '/']) || endless(text)
+}
+
+/// Whether `time`, which stands after a day, is its first moment: `00:00`, `00:00:00.000Z`.
+/// In another time zone it could be another day.
+fn midnight(time: &str) -> bool {
+    let clock = ["Z", "z", "+00:00", "-00:00", "+00"].iter().find_map(|zone| time.strip_suffix(zone)).unwrap_or(time).trim_end();
+    clock.contains(':') && clock.bytes().all(|b| matches!(b, b'0' | b':' | b'.'))
 }
 
 /// A date typed into a Table's column, as the database reads it: `2027-04-01`, or
 /// `2027-04-01 14:30:00` where the column holds times too (`time`). It is read as in a cell of a
 /// sheet. `None` when it is no date there, or has a time that the column cannot hold.
 pub(crate) fn table_date(text: &str, day_first: bool, time: bool) -> Option<String> {
-    if year_first(text) {
-        // The database would leave out what stands after a day: `2027-01-04 14:30`.
-        let (_, after) = text.trim().split_once([' ', 'T', 't']).unwrap_or_default();
-        let midnight = after.contains(':') && after.bytes().all(|b| matches!(b, b'0' | b':' | b'.'));
-        if time || after.trim().is_empty() || midnight || after.trim().eq_ignore_ascii_case("(bc)") {
+    if endless(text) {
+        return Some(text.to_string());
+    }
+    let text = text.trim();
+    let mut read = Cow::Borrowed(text);
+    let year = year_first(text);
+    if year {
+        let (day, after) = text.split_once([' ', 'T', 't']).unwrap_or((text, ""));
+        let (after, lower) = (after.trim(), after.trim().to_ascii_lowercase());
+        // The database reads a zone and `(BC)`. It would leave out other words, such as `pm`.
+        let rest = lower.replacen("(bc)", "", 1);
+        let rest = rest.strip_suffix("utc").or(rest.strip_suffix('z')).unwrap_or(&rest);
+        if after.is_empty() || lower == "(bc)" || time && !rest.contains(char::is_alphabetic) {
             return Some(text.to_string());
         }
+        // The database would leave out what stands after a day: `2027-01-04 14:30`.
+        if !time && midnight(after) {
+            return Some(day.to_string());
+        }
+        read = Cow::Owned(format!("{day} {after}"));
     }
-    let value = date_in(text.trim(), if day_first { "d/m/yyyy" } else { "general" }).filter(|n| *n >= 1.0)?;
+    let value = date_in(&read, if day_first && !year { "d/m/yyyy" } else { "general" }).filter(|n| *n >= 1.0)?;
     let seconds = (value * 86_400.0).round() as i64;
-    let day = from_excel_date(seconds.div_euclid(86_400)).ok()?.format("%Y-%m-%d");
+    let day = from_excel_date(seconds.div_euclid(86_400)).ok()?.format("%Y-%m-%d").to_string();
+    // `0027` is that year, and not 2027.
+    if year && day.get(..4) != text.get(..4) {
+        return None;
+    }
     match seconds.rem_euclid(86_400) {
-        0 => Some(day.to_string()),
+        0 => Some(day),
         s if time => Some(format!("{day} {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)),
         _ => None,
     }

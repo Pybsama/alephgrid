@@ -1402,7 +1402,7 @@ impl Workbook {
         let mut day_first: HashMap<&str, Option<(bool, bool)>> = HashMap::new();
         let mut out = Cow::Borrowed(edits);
         for (i, e) in edits.iter().enumerate() {
-            let Some(text) = e.value.as_deref().filter(|v| !v.is_empty() && !times::year_first(v)) else { continue };
+            let Some(text) = e.value.as_deref().filter(|v| !v.is_empty()) else { continue };
             let read = match day_first.get(e.column.as_str()) {
                 Some(r) => *r,
                 None => {
@@ -1414,7 +1414,7 @@ impl Workbook {
                     r
                 }
             };
-            if let Some(date) = read.and_then(|(day_first, time)| times::table_date(text, day_first, time)) {
+            if let Some(date) = read.and_then(|(day_first, time)| times::table_date(text, day_first, time)).filter(|d| d != text) {
                 out.to_mut()[i].value = Some(date);
             }
         }

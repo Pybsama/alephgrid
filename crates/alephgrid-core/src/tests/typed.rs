@@ -51,6 +51,18 @@ fn a_date_typed_into_a_table_is_read_as_in_a_cell() {
         ("en-US", "2027-01-04x", None),
         ("en-US", "2027-13-04", None),
         ("en-US", "2027-01-04 00:00:00", Some("2027-01-04")),
+        ("en-US", "2027-01-04T00:00:00Z", Some("2027-01-04")),
+        ("en-GB", "2027-01-04T00:00:00.000Z", Some("2027-01-04")),
+        ("en-US", "2027-01-04 00:00:00+00", Some("2027-01-04")),
+        ("en-US", "2027-01-04T00:00:00+00:00", Some("2027-01-04")),
+        ("en-US", "2027-01-04T00:00:00.000-00:00", Some("2027-01-04")),
+        ("en-US", "2027-01-04 12:00 am", Some("2027-01-04")),
+        ("en-US", "2027-01-04 12:00 pm", None),
+        ("en-US", "2027-01-04T00:00:01Z", None),
+        ("en-US", "2027-01-04T14:30:00Z", None),
+        ("en-US", "2027-01-04T00:00:00+05:30", None),
+        ("en-US", "2027-01-04T00:00:00-05:00", None),
+        ("en-US", "2027-01-04Z", None),
         ("en-US", "abc", None),
         ("ja-JP", "4/1/27", Some("2027-04-01")),
         ("en-GB", "4/1/27", Some("2027-01-04")),
@@ -85,6 +97,18 @@ fn a_date_with_a_time_typed_into_a_table_is_read_as_in_a_cell() {
         ("en-US", "4/1/27", Some("2027-04-01 00:00:00")),
         ("en-US", "2027-01-04 14:30:15.25", Some("2027-01-04 14:30:15.25")),
         ("en-US", "2027-01-04T14:30", Some("2027-01-04 14:30:00")),
+        ("en-US", "2027-01-04 12:00 am", Some("2027-01-04 00:00:00")),
+        ("en-US", "2027/1/4 12:00 am", Some("2027-01-04 00:00:00")),
+        ("en-US", "2027-01-04 12:00 pm", Some("2027-01-04 12:00:00")),
+        ("en-US", "2027-01-04 2:30 pm", Some("2027-01-04 14:30:00")),
+        ("en-GB", "2027/1/4 2:30:15 PM", Some("2027-01-04 14:30:15")),
+        ("en-US", "2027-01-04T2:30pm", Some("2027-01-04 14:30:00")),
+        ("en-US", "2027-01-04 14:30 pm", None),
+        ("en-US", "0027-01-04 2:30 pm", None),
+        ("en-US", "2027-01-04T14:30:00Z", Some("2027-01-04 14:30:00")),
+        ("en-US", "2027-01-04T14:30:00.000Z", Some("2027-01-04 14:30:00")),
+        ("en-US", "2027-01-04 14:30:00 UTC", Some("2027-01-04 14:30:00")),
+        ("en-US", "0044-03-15 (BC) 08:00:00", Some("0044-03-15 (BC) 08:00:00")),
         ("en-US", "13/1/27 14:30", None),
         ("en-US", "2027-01-04 x", None),
         ("en-US", "14:30", None),
@@ -165,4 +189,37 @@ fn rows_that_an_agent_adds_have_the_dates_it_wrote() {
     ] {
         assert_eq!(format!("{:#}", added("en-US", day, moment).unwrap_err()), why);
     }
+}
+
+#[test]
+fn a_day_without_end_is_typed_filled_down_and_added() {
+    let (mut t, v) = log();
+    for word in ["infinity", "-infinity", "Infinity"] {
+        t.wb.edit(v, &[edit(0, "day", word), edit(0, "moment", word), edit(1, "day", "2020-01-01"), edit(1, "moment", "2020-01-01")]).unwrap();
+        let ids: Vec<i64> = t.wb.fetch(v, 0, 2).unwrap().ids.clone();
+        for column in ["day", "moment"] {
+            t.wb.table_fill(v, column, &ids[..1], &ids[1..], false, false).unwrap();
+        }
+        let want = word.to_lowercase();
+        assert_eq!((cell(&t, v, 1, 1), cell(&t, v, 1, 2)), (want.clone(), want), "{word}");
+    }
+    let op = ChangeOp::AppendRows { table: "log".into(), columns: vec!["day".into()], rows: vec![vec![json!("infinity")]] };
+    assert_eq!(t.wb.preview_change("agent:a", &op, 5).unwrap().tables[0].sample_inserted[0]["day"], "infinity");
+}
+
+#[test]
+fn rows_that_were_approved_have_the_dates_of_the_preview() {
+    let (mut t, v) = log();
+    let row = |day: &str, moment: &str| vec![json!(9), json!(day), json!(moment)];
+    let op = ChangeOp::AppendRows {
+        table: "log".into(),
+        columns: vec!["id".into(), "day".into(), "moment".into()],
+        rows: vec![row("4/1/27", "4/1/27 14:30"), row("2027-01-04T00:00:00.000Z", "2027-01-04 12:00 am")],
+    };
+    let effect = t.wb.preview_change("agent:a", &op, 5).unwrap();
+    let n = crate::changeset::NewChangeset { op: &op, title: "rows", rationale: "", proposer: "agent:a", run: None, taint: &[], supersedes: None, operation_id: None };
+    let id = t.wb.create_changeset(n, &effect).unwrap().id;
+    t.wb.apply_changeset(&id, "user:a").unwrap().unwrap();
+    assert_eq!((cell(&t, v, 3, 1), cell(&t, v, 3, 2)), ("2027-04-01".into(), "2027-04-01 14:30:00".into()));
+    assert_eq!((cell(&t, v, 4, 1), cell(&t, v, 4, 2)), ("2027-01-04".into(), "2027-01-04 00:00:00".into()));
 }

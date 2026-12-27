@@ -262,7 +262,9 @@ review did not cover the whole code.
   Text that is no date there, such as `13/1/27`, is refused, as `abc` is in a column of numbers. So is a
   time in a column that holds only days: it was left out before. Dates that agents write or add with new
   rows are read the same way. Dates that earlier versions saved wrong are not changed: look for years
-  below 100.
+  below 100. A date typed as `4/1/27` in a filter condition is still not understood: use `yyyy-mm-dd`. SQL
+  changes and webhook "update" rules still hand their text to the database as it is. A proposal with a
+  date like `4/1/27` that was waiting from an earlier version asks to be previewed again.
 - **A value that goes to another cell stays what it is.** Dates and times could become another day, lose
   their seconds or become text when they were copied, cut, filled, sorted or moved to a cell with
   another format. Text such as `13/1/27` or `00123` could become a date or a number. This is also fixed
