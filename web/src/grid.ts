@@ -150,14 +150,18 @@ export interface NewRow { record?: number; refused?: boolean; after?: NewRow }
  *  stamp of the sheet's rows and columns, and the revision known to be in it. In a Table its column, and its record or new row;
  *  `order` until its first rows are read: what is known of their order (`TableArea.order`). */
 export interface Began {
-  lay?: { layout: number; at: number };
+  lay?: { layout: number; at: number; strict?: boolean };
   table?: string; column?: string; record?: number; generation?: number; order?: string; added?: NewRow;
   /** The entry of ours in an ordinary cell that was saved and not read since, when its text does not tell
    *  what the server has now. */
   over?: Write;
-  /** The cell was pressed while a command of the person was moving rows, columns or what cells hold. */
+  /** The cell was pressed while a command of the person was moving rows, columns or what cells hold:
+   *  no change of place is right then, also none of their own (`lay.strict`). */
   moving?: boolean;
 }
+
+/** A cell as it was seen when it was pressed. */
+export interface Pressed { cell: Cell; base: CellValue | undefined; began: Began }
 
 /** A key that writes a character. With AltGr some are written while Ctrl counts as down. */
 const prints = (e: KeyboardEvent) => e.key.length === 1 && ((!e.metaKey && !e.ctrlKey) || e.getModifierState("AltGraph"));
@@ -168,6 +172,8 @@ export interface GridHandlers {
   keeping?(text: string | null): void;
   /** What was typed meanwhile is entered nowhere; `commands` after it are not carried out. */
   notEntered?(text: string, commands: boolean, why?: string): void;
+  /** What a cell that is pressed while rows are being moved shows, and where it stands. */
+  pressed?(cell: Cell): Pressed;
   /** Asked for with the pointer while rows are being moved, at a place that can be another then. */
   notYet?(): void;
   /** A cell was pressed with ⌘ or Ctrl: open its link. False when it has none. */
@@ -1565,8 +1571,8 @@ export class Grid {
     // A second press on the cell opens it: it is still the one that was seen first.
     const seen = this.pressedAt;
     this.select({ r, c }, e.shiftKey ? this.anchor : { r, c }, false);
-    if (held) this.pressedAt = { cell: { r, c }, base: this.model.base(r, c), began: { ...this.handlers.began?.({ r, c }), moving: true } };
-    else if (seen?.cell.r === r && seen.cell.c === c) this.pressedAt = seen;
+    if (seen?.cell.r === r && seen.cell.c === c) this.pressedAt = seen;
+    else if (held || this.moving) this.pressedAt = this.handlers.pressed?.({ r, c }) ?? null;
   }
 
   /** The cell under the pointer. */
@@ -1855,14 +1861,18 @@ export class Grid {
   private keptTimer = 0;
   private keptAt = 0;
   /** A cell that was pressed meanwhile, as it was then: what is typed is for what the person saw. */
-  private pressedAt: { cell: Cell; base: CellValue | undefined; began?: Began } | null = null;
+  pressedAt: Pressed | null = null;
+  /** Commands that move rows and are not done, also when a cell was pressed since. */
+  private moving = 0;
 
   /** Do `work`, which moves rows or columns, and keep what is typed until it is done. */
   async holdKeys<T>(work: () => Promise<T>): Promise<T> {
     const on = {};
     this.holds.add(on);
-    this.pressedAt = null;
+    // A step of the command under way is no new command after the press.
+    if (!this.moving++) this.pressedAt = null;
     try { return await work(); } finally {
+      this.moving--;
       // Not when another sheet was opened meanwhile (see `stopWaiting`), or a cell was pressed.
       if (this.holds.delete(on) && !this.holds.size && !this.disposed) this.letGo();
       // The rows are drawn as they are now: a moment later the person has seen them.

@@ -16,7 +16,7 @@ const ALL = process.env.WAITING === "all";
 /** The cells of the sheet and the selection. */
 type State = { cells: (string | null)[][]; at: string };
 type Late = { ms: number; out: boolean };
-type Look = { page: Page; ws: WsClient; line: { ms: number; out: number; at: number; before?: (op: string) => Promise<void>; after?: (op: string) => Promise<void> }; state: () => Promise<State>; said: () => Promise<string>; close: () => Promise<void> };
+type Look = { page: Page; ws: WsClient; line: { ms: number; out: number; at: number; before?: (op: string) => Promise<void>; after?: (op: string) => Promise<void> }; state: (all?: boolean) => Promise<State>; said: () => Promise<string>; close: () => Promise<void> };
 
 async function look(context: BrowserContext, table: boolean): Promise<Look> {
   const wb = await server.createWorkbook("Waiting"), ws = await server.connect(wb), page = await context.newPage(), line: Look["line"] = { ms: 0, out: 0, at: 0 };
@@ -49,17 +49,18 @@ async function look(context: BrowserContext, table: boolean): Promise<Look> {
   await goToCell(page, "B3");
   await expect(page.locator(".formula-input")).toHaveValue(table ? "rome" : "x5");
   await expect(page.locator(".grid-host[role=grid], [role=grid]").first()).toBeFocused();
-  const cells = async () => {
+  /** `all`: also the records that a filter hides. */
+  const cells = async (all: boolean) => {
     if (table) {
       const { tables } = (await ws.call("sheets")).find((s) => s.name === "towns")!, { view } = tables![0];
-      const own = await ws.call("open_view", { spec: { table: "towns", sort: view.sort, filters: view.filters } });
+      const own = await ws.call("open_view", { spec: { table: "towns", sort: view.sort, filters: all ? [] : view.filters } });
       const { rows } = await ws.call("fetch", { view_id: own.view_id, row_start: 0, row_count: 12, column_start: 0, column_count: 3 });
       return rows.map((r) => [...r] as (string | null)[]);
     }
     const { rows } = await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 16, column_count: 7 });
     return Array.from({ length: 16 }, (_, r) => Array.from({ length: 7 }, (_, c) => rows[r]?.[c]?.[0] ?? null));
   };
-  return { page, ws, line, state: async () => ({ cells: await cells(), at: (await page.locator(".cell-ref").textContent()) ?? "" }),
+  return { page, ws, line, state: async (all = false) => ({ cells: await cells(all), at: (await page.locator(".cell-ref").textContent()) ?? "" }),
     said: () => page.evaluate(() => (window as unknown as { said: string[] }).said.join("\n")), close: async () => {
       await page.close();
       ws.close();
@@ -204,7 +205,7 @@ for (const [what, command] of Object.entries(COMMANDS)) for (const [then, next] 
 
 /** The value that a press at row `r` of column B shows, and the word typed after it. */
 for (const [what, command] of Object.entries(COMMANDS)) for (const clicks of [1, 2]) {
-  if (!ALL && !["Insert row above", "Insert table rows above", "Delete row", "a table's sort in the toolbar"].includes(what)) continue;
+  if (!ALL && !["Insert row above", "Insert table rows above", "Subtotals…", "Undo of an insert", "a table's sort in the toolbar"].includes(what)) continue;
   test(`${what}, then ${clicks === 1 ? "a press" : "a double press"} on another cell and a word: in the record that was seen`, async ({ context }) => {
     for (const [late, gap] of [[{ ms: 0, out: false }, 0], [{ ms: 150, out: false }, 0], [{ ms: 400, out: true }, 50], ...(ALL ? [[{ ms: 400, out: false }, 300]] as [Late, number][] : [])] as [Late, number][]) {
       const l = await look(context, !!command.table), { page } = l;
@@ -219,8 +220,10 @@ for (const [what, command] of Object.entries(COMMANDS)) for (const clicks of [1,
       const seen = await page.evaluate(() => document.querySelector<HTMLInputElement>(".grid-editor:not([style*='none'])")?.value || document.querySelector<HTMLInputElement>(".formula-input")!.value);
       await word(page, "zz");
       l.line.ms = l.line.out = 0;
-      const end = await atRest(l);
-      const said = await l.said(), all = ["x1", "x2", "x3", "x4", "x5", "oslo", "rome", "bern", "kiev", "lima"].filter((v) => seen.includes(v));
+      await atRest(l);
+      // The message waits for the end of the word.
+      await expect.poll(async () => (await l.state(true)).cells.flat().some((v) => String(v).endsWith("zz")) || /zz/.test(await l.said()), { timeout: 5000 }).toBe(true).catch(() => { /* said below */ });
+      const end = await l.state(true), said = await l.said(), all = ["x1", "x2", "x3", "x4", "x5", "oslo", "rome", "bern", "kiev", "lima"].filter((v) => seen.includes(v));
       const missing = (command.table ? ["oslo", "rome", "bern", "kiev", "lima"] : ["x1", "x2", "x3", "x4", "x5"]).filter((v) => !end.cells.flat().includes(v));
       const why = `${late.ms} ms, seen: ${seen}\nsaid: ${said}\n${JSON.stringify(end)}`;
       const gone = /Delete/.test(what) ? 1 : 0;

@@ -968,6 +968,10 @@ export class WorkbookScreen {
         copyCancelled: () => { self.clip = null; },
         region: (at) => self.sheetRegion(at),
         began: ({ r, c }) => self.began(r, c),
+        pressed: ({ r, c }) => {
+          const began = self.began(r, c);
+          return { cell: { r, c }, base: self.model.base(r, c), began: { ...began, over: undefined, lay: began.lay && { ...began.lay, strict: true }, moving: true } };
+        },
         copying: () => self.copying > 0,
         keeping: (text) => self.keepingKeys(text),
         notEntered: (text, commands, why) => {
@@ -2495,6 +2499,7 @@ export class WorkbookScreen {
   private async sameCells(id: number, was: Lay): Promise<boolean> {
     const now = this.sheets.find((s) => s.id === id)?.layout;
     if (now === undefined || now === was.layout) return true;
+    if (was.strict) return false;
     // The list can be here before the word of the change.
     for (let i = 0; i < 100 && this.heardTo < now && !this.disposed; i++) await new Promise((ok) => setTimeout(ok, 10));
     const since = this.heard.filter((x) => x.revision > was.at && x.revision <= now), others = since.filter((x) => !x.ours);
@@ -3079,11 +3084,11 @@ export class WorkbookScreen {
     const { r, c } = this.grid.active, id = this.active!.id;
     const here = () => !this.disposed && this.active?.id === id && this.grid.active.r === r && this.grid.active.c === c;
     this.grid.show({ r, c });
-    const elsewhere = () => this.gap?.end();
-    let began = this.began(r, c);
+    const elsewhere = () => this.gap?.end(), seen = this.grid.pressedAt;
+    let began = seen?.began ?? this.began(r, c);
     this.grid.host.addEventListener("pointerdown", elsewhere, true);
     await this.whileAway({ here: true, label: "Loading the cell…", why: "the cell was still being loaded", keep: (text) => {
-      if (!bar) { this.grid.startEdit(); this.grid.typeOn(text); return !!this.grid.editField(); }
+      if (!bar) { this.grid.pressedAt = seen; this.grid.startEdit(); this.grid.typeOn(text); return !!this.grid.editField(); }
       this.refreshFormulaValue();
       const field = this.formulaInput;
       field.focus();
@@ -3092,7 +3097,7 @@ export class WorkbookScreen {
       return true;
     } }, async () => {
       // The bar is for the cell that is selected when the person's own command is done.
-      if (bar) { await this.rearranged; if (here()) began = this.began(r, c); }
+      if (bar && !seen) { await this.rearranged; if (here()) began = this.began(r, c); }
       const end = Date.now() + 30_000;
       while (here() && !this.known(r, c) && Date.now() < end) await new Promise((ok) => setTimeout(ok, 10));
       if (!here() || !this.known(r, c)) return false;
@@ -3851,7 +3856,7 @@ export class WorkbookScreen {
   private showCells(edits: GridEdit[]): GridEdit[] {
     const { cells } = this.model;
     const held = edits.map((e): GridEdit => {
-      const over = this.overWhat(e.r, e.c) ?? (e.base === undefined ? e.began?.over : undefined), base = over ? undefined : e.base !== undefined ? e.base : this.model.base(e.r, e.c);
+      const over = e.began?.moving ? undefined : this.overWhat(e.r, e.c) ?? (e.base === undefined ? e.began?.over : undefined), base = over ? undefined : e.base !== undefined || e.began?.moving ? e.base : this.model.base(e.r, e.c);
       const write: Write = { turn: nextTurn(), text: e.value ?? "", base, ...(over && over !== "undo" ? { over } : {}) };
       cells.patch(e.r, e.c, e.value ?? "", base === undefined ? undefined : String(base ?? ""), write);
       return { ...e, base, over, write };
@@ -4167,7 +4172,7 @@ export class WorkbookScreen {
     const settle = (ok: boolean) => this.cellsSettled(id, edits, ok);
     const reads = [...new Set(edits.flatMap((e) => e.from ?? []))];
     await this.afterUndo();
-    const now = force ? edits : await this.checkedCells(id, edits);
+    const now = force ? edits : edits[0].began?.moving && edits[0].base === undefined ? MOVED : await this.checkedCells(id, edits);
     if (typeof now === "string") {
       settle(false);
       this.grid.invalidate();
