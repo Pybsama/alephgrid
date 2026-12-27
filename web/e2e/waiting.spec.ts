@@ -82,8 +82,8 @@ const box = async (page: Page, r: number, c: number): Promise<[number, number]> 
   return [b.x + 90 + c * 104, b.y + 36 + r * 24];
 };
 
-/** `ready` is done while everything is quick; `go` is the command. */
-type Command = { table?: boolean; ready?: (l: Look) => Promise<void>; go: (page: Page, l: Look) => Promise<void> };
+/** `ready` is done while everything is quick; `go` is the command. `once`: a second time needs no `ready`. */
+type Command = { table?: boolean; once?: boolean; ready?: (l: Look) => Promise<void>; go: (page: Page, l: Look) => Promise<void> };
 const uncheck = async (page: Page, name: string) => { await page.getByRole("checkbox", { name: new RegExp(`^${name}\\b`) }).uncheck(); };
 const settled = (page: Page) => page.waitForTimeout(700);
 const COMMANDS: Record<string, Command> = {
@@ -98,6 +98,7 @@ const COMMANDS: Record<string, Command> = {
   "Hide row": { go: (page) => palette(page, "Hide rows") },
   "Group rows": { go: (page) => palette(page, "Group rows or columns") },
   "Fold in the command palette": {
+    once: true,
     ready: async ({ page, ws }) => { await ws.call("sheet_group", { sheet: 0, axis: "rows", start: 1, count: 2, on: true }); await expect(page.locator(".outline-fold")).toHaveCount(1); await settled(page); },
     go: (page) => palette(page, "Fold group"),
   },
@@ -162,7 +163,7 @@ async function atRest(l: Look): Promise<State> {
 }
 
 async function run(l: Look, command: Command, next: Next, late: Late | null): Promise<{ base: State; end: State }> {
-  const again = async () => { await command.ready?.(l); await command.go(l.page, l); };
+  const again = async () => { if (!command.once) await command.ready?.(l); await command.go(l.page, l); };
   await command.ready?.(l);
   if (late) lateness(l, late);
   await command.go(l.page, l);
