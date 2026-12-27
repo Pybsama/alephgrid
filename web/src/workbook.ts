@@ -973,8 +973,10 @@ export class WorkbookScreen {
         region: (at) => self.sheetRegion(at),
         began: ({ r, c }) => self.began(r, c),
         pressed: ({ r, c }) => {
-          const began = self.began(r, c);
-          return { cell: { r, c }, base: self.model.base(r, c), began: { ...began, over: undefined, lay: began.lay && { ...began.lay, strict: true }, moving: true } };
+          const began = self.began(r, c), moving = Math.max(0, self.grid.commands - self.stayed);
+          const seen = { cell: { r, c }, base: self.model.base(r, c), began: { ...began, over: undefined, lay: began.lay && { ...began.lay, strict: moving > 0 }, moving } };
+          self.pressedBegan.push(seen.began);
+          return seen;
         },
         copying: () => self.copying > 0,
         keeping: (text) => self.keepingKeys(text),
@@ -3825,6 +3827,13 @@ export class WorkbookScreen {
     const unsure: { e: GridEdit; at: number }[] = [], out: GridEdit[] = [];
     for (const e of edits) {
       let w = e.over;
+      // Pressed during an Undo that moved nothing: it is for what the cell holds after that.
+      if (e.began?.moving === 0 && !e.added) {
+        const base = await read(e).catch(() => undefined);
+        if (base === undefined) return lost;
+        out.push({ ...e, over: undefined, base });
+        continue;
+      }
       if (!w || w === "undo") { out.push(e); continue; }
       // What was never sent left the cell as it was.
       while (w.over && w.state === "unsent") w = w.over;
@@ -4320,9 +4329,11 @@ export class WorkbookScreen {
     // It can change a sheet that is not open.
     this.leftShown.clear();
     // After any edit still being sent, whichever kind it is. It can bring back or take away rows.
-    await this.rearranging(async () => { await this.inTableOrder(() => this.inSheetOrder(async () => {
+    let stays = false;
+    await this.rearranging(async () => { try { await this.inTableOrder(() => this.inSheetOrder(async () => {
       try {
         const out = await this.rpc.call(redo ? "step_redo" : "step_undo", step === undefined ? {} : { step });
+        if (stays = !out || STAYS.test(out.label)) this.stayedPut();
         if (!out) { toast(redo ? "Nothing to redo" : "Nothing of yours to undo"); return; }
         // An agent's change is never taken back in silence: the message says whose it was.
         const back = out.agent ? { label: redo ? "Undo" : "Redo", run: () => void this.flip(!redo, out.step) } : undefined;
@@ -4334,7 +4345,7 @@ export class WorkbookScreen {
         if (step === undefined) this.reportConflict(e);
         if ((e as RpcError).code === "conflict") await this.refreshSheet(true);
       } finally { this.flippedTo = which; }
-    })); await this.afterUndo(); });
+    })); await this.afterUndo(); } finally { if (stays) this.stayed--; } });
     this.ourTurn = Date.now() + 2000;
     this.agents.refresh();
     return refused;
@@ -5135,12 +5146,13 @@ export class WorkbookScreen {
   /** A command of the person that adds, removes, hides or orders rows or columns. What is typed before
    *  its answer and the rows as they are then is kept, and is for the cell that is selected then. */
   private rearranging<T>(work: () => Promise<T>): Promise<T> {
-    const { active } = this, refused = this.turnedDown + this.rpc.refused.count, others = this.othersMoved;
+    const { active } = this, refused = this.turnedDown + this.rpc.refused.count, others = this.othersMoved, { drops } = this.rpc;
+    if (!this.grid.commands) this.pressedBegan = [];
     const lay = active && this.lay(active.id, this.grid.active.r);
     /** Why what waits is for no cell that is known, if it is not. */
     const lost = async () => {
       if (this.turnedDown + this.rpc.refused.count !== refused) return this.rpc.refused.why || "The rows or columns were not moved";
-      if (this.othersMoved !== others || (active && lay && !await this.sameCells(active.id, lay))) return "Someone else moved rows or columns at the same time";
+      if (this.othersMoved !== others || (active && lay && !await this.sameCells(active.id, lay))) return this.rpc.drops === drops ? "Someone else moved rows or columns at the same time" : "The connection was lost while the rows or columns were being moved";
       return null;
     };
     const run = this.grid.holdKeys(() => this.somewhere(async () => {
@@ -5152,6 +5164,14 @@ export class WorkbookScreen {
     }));
     this.rearranged = run.then(() => {}, () => {});
     return run;
+  }
+  /** Cells that were pressed while commands were under way, and commands that are not done but are known to
+   *  have moved nothing. */
+  private pressedBegan: Began[] = [];
+  private stayed = 0;
+  private stayedPut(): void {
+    this.stayed++;
+    for (const b of this.pressedBegan) if (b.moving && !--b.moving && b.lay) b.lay.strict = false;
   }
   /** Commands that the page itself did not carry out, as the rows had changed. */
   private turnedDown = 0;

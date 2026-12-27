@@ -155,9 +155,10 @@ export interface Began {
   /** The entry of ours in an ordinary cell that was saved and not read since, when its text does not tell
    *  what the server has now. */
   over?: Write;
-  /** The cell was pressed while a command of the person was moving rows, columns or what cells hold:
-   *  no change of place is right then, also none of their own (`lay.strict`). */
-  moving?: boolean;
+  /** The cell was pressed while commands of the person were moving rows, columns or what cells hold, and
+   *  this many of them may have: no change of place is right then, also none of their own (`lay.strict`).
+   *  0: it turned out that they moved nothing, and it is a cell like any other. */
+  moving?: number;
 }
 
 /** A cell as it was seen when it was pressed. */
@@ -861,7 +862,7 @@ export class Grid {
     if (!this.model.columns()[this.active.c] || !this.handlers.beforeEdit({ ...this.active }, initial)) return;
     const cell = this.model.cell(this.active.r, this.active.c);
     this.editing = { ...this.active };
-    const seen = this.pressedAt;
+    const seen = this.pressedAt?.began.moving ? this.pressedAt : null;
     this.pressedAt = null;
     this.editingBase = seen ? seen.base : this.model.base(this.active.r, this.active.c);
     this.editingBegan = seen ? seen.began : this.handlers.began?.({ ...this.active });
@@ -1884,6 +1885,8 @@ export class Grid {
 
   /** Rows or columns are being moved, and no other cell was pressed since. */
   get holding(): boolean { return !!this.holds.size; }
+  /** Commands that move rows and are not done. */
+  get commands(): number { return this.moving; }
   /** Something the person did waits for the rows. */
   get keeping(): boolean { return !!this.kept.length; }
   /** The text in it: each entry as it is typed now. */

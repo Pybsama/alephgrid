@@ -528,6 +528,68 @@ test("a double click on a tab renames also when no pointerdown came with the pre
   await expect(page.getByRole("dialog", { name: "Rename sheet" })).toBeVisible();
 });
 
+test("a double click on a tab renames also when its second press comes before the first one is over", async ({ page }) => {
+  await start(page, "One", "Two");
+  // The order in which a browser can send them: the second press right after the first, and time before
+  // it is let go. A click goes to the tab only while the one that was pressed is still there.
+  await tab(page, "Two").evaluate(async (first) => {
+    const { x, y, width, height } = first.getBoundingClientRect(), at = { bubbles: true, cancelable: true, view: window, clientX: x + width / 3, clientY: y + height / 2 };
+    const under = () => document.elementFromPoint(at.clientX, at.clientY)!;
+    const send = (to: Element, type: string, detail: number) => to.dispatchEvent(new MouseEvent(type, { ...at, detail }));
+    for (const type of ["mousedown", "mouseup", "click"]) send(under(), type, 1);
+    const pressed = under();
+    send(pressed, "mousedown", 2);
+    await new Promise((ok) => setTimeout(ok, 100));
+    const now = under();
+    send(now, "mouseup", 2);
+    if (now === pressed) send(now, "click", 2);
+  });
+  await expect(page.getByRole("dialog", { name: "Rename sheet" })).toBeVisible();
+});
+
+test("a fill right after an Undo and arrows waits with the arrows, and fills the cells that they select", async ({ page }) => {
+  const { ws, line } = await start(page, "One");
+  await ws.call("sheet_set", { sheet: 0, inputs: [{ row: 0, column: 0, value: "1" }, { row: 0, column: 1, value: "=A1*2" }] });
+  await goToCell(page, "A5");
+  await page.keyboard.type("x");
+  await page.keyboard.press("Enter");
+  await expect.poll(async () => (await column(ws, "One"))[4]).toBe("x");
+  line.ms = 400;
+  for (const key of ["ControlOrMeta+z", "ControlOrMeta+Home", "ArrowRight", "Shift+ArrowRight", "ControlOrMeta+r"]) await page.keyboard.press(key);
+  await expect.poll(() => column(ws, "One", 2)).toEqual(["4", null, null, null, null, null]);
+  expect(await column(ws, "One", 1)).toEqual(["2", null, null, null, null, null]);
+  await expect(at(page)).toHaveText("B1:C1");
+});
+
+// CI runs one of each pair; WAITING=all runs all of them, and more in waiting.spec.ts.
+for (const table of [false, true]) for (const redo of [false, true]) for (const way of ["a double press", "a press"]) for (const late of ["ms", "out"] as const) {
+  if (process.env.WAITING !== "all" && (way === "a press" || (late === "out") !== (table === redo) || ((process.env.E2E_BROWSER ?? "chromium") !== "chromium" && (table || redo)))) continue;
+  test(`${way} on the cell of ${table ? "a table" : "an ordinary sheet"} during ${redo ? "Redo" : "Undo"}: what is typed is for what it holds after that (${late === "ms" ? "the answer" : "the command"} is late)`, async ({ page }) => {
+    const { ws, line } = await start(page, "Calc"), name = table ? "towns" : "Calc";
+    if (table) await ws.call("create_table_from_query", { name, sql: "SELECT * FROM (VALUES ('a', 'k'), ('old', 'l')) t(city, note)" });
+    else await ws.call("sheet_set", { sheet: 0, inputs: [{ row: 2, column: 0, value: "old" }] });
+    const held = async () => (table ? (await ws.call("query", { sql: "SELECT city FROM towns WHERE note = 'l'" })).rows[0][0] : (await column(ws, name))[2]);
+    if (table) await tab(page, name).click();
+    await goToCell(page, "A3");
+    await expect(bar(page)).toHaveValue("old");
+    await page.keyboard.type("new");
+    await page.keyboard.press("Enter");
+    await expect.poll(held).toBe("new");
+    await page.keyboard.press("ArrowUp");
+    if (redo) { await page.keyboard.press("ControlOrMeta+z"); await expect.poll(held).toBe("old"); await expect(bar(page)).toHaveValue("old"); }
+    await page.waitForTimeout(500);
+    line[late] = 300;
+    await page.keyboard.press(redo ? "ControlOrMeta+Shift+z" : "ControlOrMeta+z");
+    const b = (await cells(page).boundingBox())!, [x, y] = [b.x + 90, b.y + 36 + 2 * 24];
+    if (way === "a press") await page.mouse.click(x, y); else await page.mouse.dblclick(x, y);
+    await page.keyboard.type(way === "a press" ? "zz" : "+x");
+    await page.keyboard.press("Enter");
+    await expect.poll(held).toBe(way === "a press" ? "zz" : `${redo ? "new" : "old"}+x`);
+    await expect(errors(page)).toHaveCount(0);
+    await expect(note(page)).toBeHidden();
+  });
+}
+
 const cells = (page: Page) => page.locator(".grid-host[role=grid], [role=grid]").first();
 const tool = (page: Page, name: string | RegExp) => page.getByRole("toolbar", { name: "Workbook tools" }).getByRole("button", typeof name === "string" ? { name, exact: true } : { name });
 

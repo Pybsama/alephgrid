@@ -416,6 +416,8 @@ export class Rpc {
   readonly revisions = new RevisionTracker();
   /** How many changes of this page were refused or lost, and why the last one was. */
   refused = { count: 0, why: "" };
+  /** How often the connection was lost. */
+  drops = 0;
   /** The revision the workbook was at when this connection began. */
   greeting = 0;
   private greeted = false;
@@ -496,6 +498,7 @@ export class Rpc {
       ws.onclose = () => {
         if (this.closed || this.ws !== ws) return;
         this.ws = null;
+        this.drops++;
         for (const p of this.connecting.splice(0)) p.reject(new RpcError("not connected", "unavailable"));
         this.dropped();
         this.onStatus("closed");
