@@ -377,6 +377,11 @@ for (const stays of [true, false]) test(`leaving the workbook while a word waits
   await expect(bar(page)).toHaveValue("old");
   const go = gate(line, ["sheet_insert_rows"]);
   await menuCommand(page, "Insert", /[Rr]ow.* above/);
+  if (!stays) {
+    // Also when another cell was pressed first.
+    const box = (await cells(page).boundingBox())!;
+    await page.mouse.click(box.x + 400, box.y + 200);
+  }
   await page.keyboard.type("word");
   await page.keyboard.press("Enter");
   await menuCommand(page, "File", "All workbooks");
@@ -563,7 +568,7 @@ test("a fill right after an Undo and arrows waits with the arrows, and fills the
 
 // CI runs one of each pair; WAITING=all runs all of them, and more in waiting.spec.ts.
 for (const table of [false, true]) for (const redo of [false, true]) for (const way of ["a double press", "a press"]) for (const late of ["ms", "out"] as const) {
-  if (process.env.WAITING !== "all" && (way === "a press" || (late === "out") !== (table === redo) || ((process.env.E2E_BROWSER ?? "chromium") !== "chromium" && (table || redo)))) continue;
+  if (process.env.WAITING !== "all" && (way === "a press" || (late === "out") !== (table === redo))) continue;
   test(`${way} on the cell of ${table ? "a table" : "an ordinary sheet"} during ${redo ? "Redo" : "Undo"}: what is typed is for what it holds after that (${late === "ms" ? "the answer" : "the command"} is late)`, async ({ page }) => {
     const { ws, line } = await start(page, "Calc"), name = table ? "towns" : "Calc";
     if (table) await ws.call("create_table_from_query", { name, sql: "SELECT * FROM (VALUES ('a', 'k'), ('old', 'l')) t(city, note)" });
@@ -735,7 +740,7 @@ for (const how of ["before the answer", "at once"]) {
   });
 }
 
-test("keys that wait for inserted rows are corrected, given up at a press on another cell, and told when another sheet is opened", async ({ page }) => {
+test("keys that wait for inserted rows are corrected, end at a press on another cell, and are told when another sheet is opened", async ({ page }) => {
   const { ws, line } = await start(page, "Calc", "Other");
   await goToCell(page, "B2");
   let go = gate(line, ["sheet_insert_rows"]);
@@ -753,18 +758,19 @@ test("keys that wait for inserted rows are corrected, given up at a press on ano
   await page.keyboard.press("Enter");
   await expect.poll(async () => [(await column(ws, "Calc", 1))[1], (await column(ws, "Calc", 2))[1]]).toEqual(["word", "two"]);
   await expect(errors(page)).toHaveCount(0);
-  // Not for the cell that is pressed.
+  // For the cell that was selected, as when nothing waits; the press is for a row that moved.
   await goToCell(page, "B2");
   await expect(bar(page)).toHaveValue("word");
   const box = (await cells(page).boundingBox())!;
   go = gate(line, ["sheet_insert_rows"]);
   await menuCommand(page, "Insert", /[Rr]ow.* above/);
-  await page.keyboard.type("lost");
+  await page.keyboard.type("kept");
   await page.mouse.click(box.x + 400, box.y + 200);
-  await expect(errors(page)).toContainText("“lost” was not entered");
   go();
-  await expect.poll(async () => (await column(ws, "Calc", 1))[2]).toBe("word");
+  await expect.poll(async () => (await column(ws, "Calc", 1)).slice(1, 3)).toEqual(["kept", "word"]);
   await expect(editor(page)).toBeHidden();
+  await expect(page.locator(".toast").last()).toContainText("The rows or columns moved before the click. Try again.");
+  await expect(at(page)).toHaveText("B2");
   // Nor for another sheet.
   await goToCell(page, "B2");
   go = gate(line, ["sheet_insert_rows"]);

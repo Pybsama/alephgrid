@@ -392,9 +392,13 @@ review did not cover the whole code.
 - When such a command is refused, or somebody else moves rows or columns at the same moment, what you typed
   after it is entered nowhere, and a message names the text. So is a text with a key that cannot be kept,
   such as an undo inside the word.
-- A cell that you press while rows are being moved is the one you see. What you type then goes into that
-  record or cell, or is kept in the note. A right click opens its menu when the rows are there, if
-  its place still has what you saw.
+- A press on a cell, a drag, a double click, a right click and a click in the formula bar wait too while rows are
+  being moved. They are done when the rows are there, if the place still shows what you pressed. If not, nothing
+  you did after it is carried out, and a message says so and names what you typed. Before, *Delete*, a paste or
+  *Delete row* could act on another row that had moved there.
+- When a word that waits is given up, all of it is, with the letters you still type. The end of the word could be
+  entered alone. When a value is refused, what you typed behind it while rows were being moved is not entered.
+- A word typed right after a paste goes over the pasted value, also while rows are being moved. It was lost.
 - *Insert cells…*, *Delete cells…*, *Sort…* and *Subtotals…* close as soon as you confirm them. Keys that you
   typed next went into the closing dialog. If the change is refused, a message says why.
 - Enter and Tab go past hidden rows and columns at once. After a filter, the second word could go into a row
