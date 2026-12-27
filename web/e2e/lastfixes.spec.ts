@@ -100,6 +100,33 @@ test.describe("find and replace in a selection", () => {
     expect(await column(0, 0, 3)).toEqual(["a2", "b1", "c1"]);
   });
 
+  test("Replace in a date gives the date that is shown then, or leaves the cell and says so", async ({ page }) => {
+    const { ws, column } = await setUp(page, [["2027-01-04", "=TEXT(A1,\"yyyy-mm-dd\")"], ["2027-02-04", "=TEXT(A2,\"yyyy-mm-dd\")"]], async (ws) => {
+      await ws.call("sheet_style", { sheet: 0, area: { row: 0, column: 0, rows: 2, columns: 1 }, style: { num_fmt: "d/m/yy" } });
+    });
+    await page.keyboard.press("ControlOrMeta+Shift+h");
+    const bar = page.locator(".find-bar"), one = bar.getByRole("button", { name: "Replace", exact: true });
+    await bar.getByRole("searchbox", { name: "Find" }).fill("4/");
+    await bar.getByRole("textbox", { name: "Replace with" }).fill("5/");
+    await goToCell(page, "A1");
+    await one.click();
+    await expect.poll(() => column(0, 0, 2)).toEqual(["5/1/27", "4/2/27"]);
+    await expect.poll(() => column(1, 0, 2)).toEqual(["2027-01-05", "2027-02-04"]);
+    // The 30th of February is no date.
+    await bar.getByRole("textbox", { name: "Replace with" }).fill("30/");
+    await goToCell(page, "A2");
+    await one.click();
+    await expect(page.locator(".toast")).toContainText("A2 was left as it is: the new text does not fit what the cell holds.");
+    expect(await column(0, 0, 2)).toEqual(["5/1/27", "4/2/27"]);
+    // Of two dates, one can be shown.
+    await ws.call("sheet_set", { sheet: 0, inputs: [{ row: 0, column: 0, value: "2027-01-04" }] });
+    await bar.getByRole("button", { name: "Preview" }).click();
+    await expect(bar.getByRole("status")).toHaveText("1 of 2 matches will change");
+    await bar.getByRole("button", { name: "Replace all" }).click();
+    await expect(page.getByText("Replaced 1 cell; 1 match was left as it is.")).toBeVisible();
+    await expect.poll(() => column(1, 0, 2)).toEqual(["2027-01-30", "2027-02-04"]);
+  });
+
   test("the steps and Replace stay in the selection, and the whole sheet is one choice away", async ({ page }) => {
     const { column } = await setUp(page, rows);
     await goToCell(page, "A2:A4");
