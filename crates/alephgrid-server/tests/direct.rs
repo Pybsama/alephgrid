@@ -600,6 +600,21 @@ async fn values_worked_out_from_a_masked_range_are_hidden() {
     assert!(!tells(&v, "4242"), "{v}");
 }
 
+/// A date that an agent writes as people do is that date in a new row, or the row is refused (#117).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_date_in_a_new_row_is_the_date_that_was_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _admin, _wb, mut ws, mut a) = team_with(dir.path(), &["governance"]).await;
+    ws.ok("create_table_from_query", json!({ "name": "log", "sql": "SELECT 1 AS id, DATE '2020-01-01' AS day" })).await;
+    let row = |day: &str| json!({ "title": "One more", "table": "log", "columns": ["id", "day"], "rows": [[2, day]] });
+    let v = a.ok("propose_append_rows", row("4/1/27")).await.to_string();
+    assert!(v.contains("2027-04-01") && !v.contains("0004-01-27"), "{v}");
+    for day in ["13/1/27", "2027-01-04 14:30"] {
+        let e = a.refused("propose_append_rows", row(day)).await;
+        assert!(e.contains("is not a date"), "{e}");
+    }
+}
+
 /// A pivot shows an agent nothing of a masked column, or of masked cells, it reads.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pivot_does_not_show_masked_values() {

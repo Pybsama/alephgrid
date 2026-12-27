@@ -1387,6 +1387,15 @@ impl Workbook {
         self.mutating("edit", Some(id), |wb| wb.edit_in_txn(id, edits))
     }
 
+    /// How dates that are typed into a column of a Table are read: day first, and with a time.
+    /// `None` when it holds no dates.
+    pub(crate) fn dates_in(&self, table: &str, column: &Column) -> Result<Option<(bool, bool)>> {
+        Ok(match column.kind {
+            Kind::Date | Kind::Datetime => Some((crate::analysis::shows_day_first(&self.conn, table, &column.name)?, column.kind == Kind::Datetime)),
+            _ => None,
+        })
+    }
+
     /// `edits` with the dates that were typed (`4/1/27`) as the database reads them. What is no
     /// date stays as it is, and is refused with the other values.
     pub(crate) fn typed_dates<'a>(&self, table: &str, columns: &[Column], edits: &'a [CellEdit]) -> Result<Cow<'a, [CellEdit]>> {
@@ -1397,8 +1406,8 @@ impl Workbook {
             let read = match day_first.get(e.column.as_str()) {
                 Some(r) => *r,
                 None => {
-                    let r = match columns.iter().find(|c| c.name == e.column).filter(|c| matches!(c.kind, Kind::Date | Kind::Datetime)) {
-                        Some(c) => Some((crate::analysis::shows_day_first(&self.conn, table, &c.name)?, c.kind == Kind::Datetime)),
+                    let r = match columns.iter().find(|c| c.name == e.column) {
+                        Some(c) => self.dates_in(table, c)?,
                         None => None,
                     };
                     day_first.insert(&e.column, r);
@@ -1486,8 +1495,8 @@ impl Workbook {
             }
             for value in values.iter().filter_map(|(_, v)| *v) {
                 crate::wire::check_exact_input(col, value).map_err(|e| anyhow!(e))?;
-                // The database would read `13/1/27` as a day of the year 13.
-                if matches!(col.kind, Kind::Date | Kind::Datetime) && !times::year_first(value) {
+                // The database would read `13/1/27` as a day of the year 13. A date was read above.
+                if matches!(col.kind, Kind::Date | Kind::Datetime) && (!times::year_first(value) || times::table_date(value, false, col.kind == Kind::Datetime).is_none()) {
                     bail!("{value:?} is not {}, which {:?} holds", crate::wire::type_words(&col.sql_type), col.name);
                 }
             }

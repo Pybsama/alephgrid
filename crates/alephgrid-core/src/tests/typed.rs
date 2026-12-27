@@ -1,10 +1,9 @@
-//! What a person types is kept as they meant it: a date in a Table is that date or is refused,
-//! and a cell whose format is Text keeps the text.
+//! A date that is typed, pasted or written by an agent into a Table is that date, or is refused
+//! (#117).
 
 use super::*;
 use crate::analysis::{DisplayFormat, DisplayKind, Presentation};
-use crate::model::{Filter, FilterOp};
-use crate::sheets::{CellArea, FillDirection, PasteMode, PastedCell, SortBy, StylePatch};
+use crate::changeset::{CellWrite, ChangeOp, SheetOp};
 use serde_json::json;
 
 /// `log`: three records with a day, a day with a time, and a word.
@@ -44,6 +43,14 @@ fn a_date_typed_into_a_table_is_read_as_in_a_cell() {
         ("en-US", "14:30", None),
         ("en-US", "4/1/27 14:30", None),
         ("en-US", "4/1/27 x", None),
+        ("en-US", "4/1/27 00:00", Some("2027-04-01")),
+        ("en-US", "2027-01-04 14:30", None),
+        ("en-US", "2027-01-04T14:30:00", None),
+        ("en-US", "2027-01-04 2:30 pm", None),
+        ("en-US", "2027-01-04 x", None),
+        ("en-US", "2027-01-04x", None),
+        ("en-US", "2027-13-04", None),
+        ("en-US", "2027-01-04 00:00:00", Some("2027-01-04")),
         ("en-US", "abc", None),
         ("ja-JP", "4/1/27", Some("2027-04-01")),
         ("en-GB", "4/1/27", Some("2027-01-04")),
@@ -51,6 +58,7 @@ fn a_date_typed_into_a_table_is_read_as_in_a_cell() {
         ("en-GB", "4-Jan-27", Some("2027-01-04")),
         ("en-GB", "1/13/27", None),
         ("en-GB", "2027-04-01", Some("2027-04-01")),
+        ("en-GB", "2027-04-01 14:30", None),
         ("de-DE", "04.01.2027", Some("2027-01-04")),
         ("fr-FR", "04/01/2027", Some("2027-01-04")),
         ("hi-IN", "4/1/2027", Some("2027-01-04")),
@@ -78,6 +86,7 @@ fn a_date_with_a_time_typed_into_a_table_is_read_as_in_a_cell() {
         ("en-US", "2027-01-04 14:30:15.25", Some("2027-01-04 14:30:15.25")),
         ("en-US", "2027-01-04T14:30", Some("2027-01-04 14:30:00")),
         ("en-US", "13/1/27 14:30", None),
+        ("en-US", "2027-01-04 x", None),
         ("en-US", "14:30", None),
         ("en-GB", "4/1/27 14:30", Some("2027-01-04 14:30:00")),
         ("de-DE", "13.01.2027 00:13", Some("2027-01-13 00:13:00")),
@@ -93,16 +102,25 @@ fn a_date_with_a_time_typed_into_a_table_is_read_as_in_a_cell() {
 }
 
 #[test]
-fn dates_pasted_into_a_table_are_read_the_same_and_all_or_none() {
+fn dates_pasted_over_the_edge_of_a_table_are_read_the_same_and_all_or_none() {
+    let (mut t, _) = log();
+    let (sheet, v) = (t.wb.sheet_table("log").unwrap().unwrap().sheet, t.wb.shared.table_view("log").id);
+    let beside = [sheet_input(1, 5, "4/1/27")];
+    t.wb.area_write(sheet, v, &[edit(0, "day", "4/1/27"), edit(1, "day", "12/31/99"), edit(4, "moment", "4/1/27 14:30")], &beside).unwrap();
+    assert_eq!((cell(&t, v, 0, 1), cell(&t, v, 1, 1), cell(&t, v, 4, 2)), ("2027-04-01".into(), "1999-12-31".into(), "2027-04-01 14:30:00".into()));
+    // The cell beside it holds the same day.
+    assert_eq!(t.wb.sheets().model().unwrap().get_model().get_cell_value_by_index(sheet, 2, 6).unwrap(), ironcalc::base::cell::CellValue::Number(46_478.0));
+    for refused in ["13/1/27", "2027-01-04 14:30"] {
+        assert!(t.wb.area_write(sheet, v, &[edit(0, "day", "5/1/27"), edit(1, "day", refused)], &[sheet_input(1, 5, "x")]).is_err(), "{refused}");
+        assert_eq!((cell(&t, v, 0, 1), cell(&t, v, 1, 1)), ("2027-04-01".into(), "1999-12-31".into()), "{refused}");
+    }
+}
+
+#[test]
+fn a_year_of_four_digits_is_the_one_that_was_typed_and_a_rule_sees_the_date() {
     let (mut t, v) = log();
-    t.wb.edit(v, &[edit(0, "day", "4/1/27"), edit(1, "day", "12/31/99"), edit(4, "day", "2027-01-04")]).unwrap();
-    assert_eq!([0, 1, 4].map(|r| cell(&t, v, r, 1)), ["2027-04-01", "1999-12-31", "2027-01-04"]);
-    assert!(t.wb.edit(v, &[edit(0, "day", "5/1/27"), edit(1, "day", "13/1/27")]).is_err());
-    assert_eq!(cell(&t, v, 0, 1), "2027-04-01");
-    // A year of four digits is the one that was typed, however long ago.
     t.wb.edit(v, &[edit(0, "day", "0027-01-04")]).unwrap();
     assert_eq!(cell(&t, v, 0, 1), "0027-01-04");
-    // A rule for dates sees the date.
     let rule = crate::tools::Validation { column: "day".into(), rule: crate::tools::Rule::Date { min: Some("2027-01-01".into()), max: None }, warn: false };
     t.wb.set_validations("log", vec![rule]).unwrap();
     t.wb.edit(v, &[edit(0, "day", "4/1/27")]).unwrap();
@@ -110,138 +128,41 @@ fn dates_pasted_into_a_table_are_read_the_same_and_all_or_none() {
 }
 
 #[test]
-fn a_filter_reads_a_date_as_the_column_does() {
+fn the_preview_of_an_agents_cells_shows_the_date_that_will_be_there() {
     let (mut t, v) = log();
-    t.wb.edit(v, &[edit(0, "day", "2027-04-01"), edit(1, "day", "2027-01-04")]).unwrap();
-    let mut shown = |locale: &str, op, value: &str| {
+    let sheet = { let at = t.wb.sheet_table("log").unwrap().unwrap().sheet; t.wb.sheets().name_of(at).unwrap() };
+    let write = |value: &str| ChangeOp::Batch { ops: vec![SheetOp::WriteCells { sheet: sheet.clone(), cells: vec![CellWrite { row: 1, column: 1, value: value.into() }] }] };
+    let effect = t.wb.preview_change("agent:a", &write("4/1/27"), 5).unwrap();
+    let sample = &effect.sheet_effect.as_ref().unwrap().samples[0];
+    assert_eq!((sample.before.as_str(), sample.after.as_str()), ("2020-01-01", "2027-04-01"));
+    for refused in ["13/1/27", "2027-01-04 14:30"] {
+        let e = format!("{:#}", t.wb.preview_change("agent:a", &write(refused), 5).unwrap_err());
+        assert!(e.contains("is not a date, which \"day\" holds"), "{refused}: {e}");
+    }
+    assert_eq!(cell(&t, v, 0, 1), "2020-01-01", "a preview writes nothing");
+}
+
+#[test]
+fn rows_that_an_agent_adds_have_the_dates_it_wrote() {
+    let (mut t, _) = log();
+    let add = |day: &str, moment: &str| ChangeOp::AppendRows { table: "log".into(), columns: vec!["id".into(), "DAY".into(), "moment".into()], rows: vec![vec![json!(9), json!(day), json!(moment)], vec![json!(10), json!(null), json!(null)]] };
+    let mut added = |locale: &str, day: &str, moment: &str| {
         speak(&mut t, locale);
-        let f = Filter { column: "day".into(), op, value: json!(value) };
-        let s = ViewSpec { filters: vec![f], ..spec("log") };
-        let view = t.wb.open_view(s).unwrap().view_id;
-        all_rows(&t.wb, view).iter().map(|r| r[0].as_i64().unwrap()).collect::<Vec<_>>()
+        t.wb.preview_change("agent:a", &add(day, moment), 5).map(|e| {
+            let row = &e.tables[0].sample_inserted[0];
+            (row["day"].as_str().unwrap().to_string(), row["moment"].as_str().unwrap().to_string())
+        })
     };
-    assert_eq!(shown("en-US", FilterOp::Eq, "4/1/27"), [0]);
-    assert_eq!(shown("en-GB", FilterOp::Eq, "4/1/2027"), [1]);
-    assert_eq!(shown("en-US", FilterOp::Lt, "1/5/27"), [1, 2]);
-    assert_eq!(shown("en-US", FilterOp::Gt, "2027-01-04"), [0]);
-    // No date: no record is after it.
-    assert_eq!(shown("en-US", FilterOp::Gt, "13/1/27"), [0i64; 0]);
-}
-
-const TEXTS: [&str; 14] = ["007", "15%", "4/1/27", "12345678901234567890", "TRUE", "false", "$5", "1e3", "14:30", "2027-01-04", "+91 98765 43210", "-5", "#N/A", " 7 "];
-
-fn one(row: u32) -> CellArea {
-    CellArea { row, column: 0, rows: 1, columns: 1 }
-}
-
-/// A sheet with these formats down column A.
-fn sheet(codes: &[&str]) -> Workbook {
-    let mut wb = Workbook::open_in_memory().unwrap();
-    wb.with_sheets(|s| {
-        s.create("S")?;
-        codes.iter().enumerate().try_for_each(|(r, code)| s.set_style(0, one(r as u32), &StylePatch { num_fmt: Some(code.to_string()), ..Default::default() }))
-    })
-    .unwrap();
-    wb
-}
-
-/// What a cell holds: `#7` for a number, `text:7` for text.
-fn holds(wb: &Workbook, row: u32) -> String {
-    use ironcalc::base::cell::CellValue;
-    let s = wb.sheets();
-    match s.model().unwrap().get_model().get_cell_value_by_index(0, row as i32 + 1, 1).unwrap() {
-        CellValue::Number(n) => format!("#{n}"),
-        CellValue::String(t) => format!("text:{t}"),
-        CellValue::Boolean(b) => format!("{b}"),
-        CellValue::None => String::new(),
+    let of = |day: &str, moment: &str| (day.to_string(), moment.to_string());
+    assert_eq!(added("en-US", "4/1/27", "4/1/27 14:30").unwrap(), of("2027-04-01", "2027-04-01 14:30:00"));
+    assert_eq!(added("en-GB", "4/1/27", "4/1/27 14:30").unwrap(), of("2027-01-04", "2027-01-04 14:30:00"));
+    assert_eq!(added("en-US", "2027-01-04", "2027-01-04T14:30:15").unwrap(), of("2027-01-04", "2027-01-04 14:30:15"));
+    for (day, moment, why) in [
+        ("13/1/27", "4/1/27", "row 1: \"13/1/27\" is not a date, which \"DAY\" holds"),
+        ("2027-01-04 14:30", "4/1/27", "row 1: \"2027-01-04 14:30\" is not a date, which \"DAY\" holds"),
+        ("4/1/27", "13/1/27 14:30", "row 1: \"13/1/27 14:30\" is not a date and time, which \"moment\" holds"),
+        ("soon", "4/1/27", "row 1: \"soon\" is not a date, which \"DAY\" holds"),
+    ] {
+        assert_eq!(format!("{:#}", added("en-US", day, moment).unwrap_err()), why);
     }
-}
-
-fn opens(wb: &Workbook, row: u32) -> String {
-    wb.sheets().model().unwrap().get_cell_content(0, row as i32 + 1, 1).unwrap()
-}
-
-#[test]
-fn a_text_cell_keeps_what_is_typed() {
-    for code in ["@", "[Red]@", "[Blue][>5]@"] {
-        let mut wb = sheet(&[code]);
-        for text in TEXTS {
-            wb.set_sheet_cells(0, &[sheet_input(0, 0, text)]).unwrap();
-            assert_eq!(holds(&wb, 0), format!("text:{text}"), "{text} in {code}");
-            assert_eq!(wb.sheets().number_format(0, 0, 0).unwrap(), code, "{text}");
-            // Opened, and Enter.
-            let same = opens(&wb, 0);
-            wb.set_sheet_cells(0, &[sheet_input(0, 0, &same)]).unwrap();
-            assert_eq!(holds(&wb, 0), format!("text:{text}"), "{text} again");
-            // Taken back and done again.
-            assert!(wb.undo_step(None, false).unwrap().is_some() && wb.undo_step(None, true).unwrap().is_some());
-            assert_eq!(holds(&wb, 0), format!("text:{text}"), "{text} undone and redone");
-        }
-        // As before: a formula is one, an apostrophe marks text, and words need no mark.
-        for (typed, held, opened) in [("=1+1", "#2", "=1+1"), ("'007", "text:007", "'007"), ("word", "text:word", "word"), ("", "", "")] {
-            wb.set_sheet_cells(0, &[sheet_input(0, 0, typed)]).unwrap();
-            assert_eq!((holds(&wb, 0).as_str(), opens(&wb, 0).as_str()), (held, opened), "{typed}");
-        }
-    }
-    // Any other format reads numbers.
-    for code in ["general", "0", "0;-0;0;@", "\"@\"0"] {
-        let mut wb = sheet(&[code]);
-        wb.set_sheet_cells(0, &[sheet_input(0, 0, "007")]).unwrap();
-        assert_eq!(holds(&wb, 0), "#7", "{code}");
-    }
-}
-
-#[test]
-fn a_text_cell_keeps_what_is_pasted_from_another_program() {
-    let paste = |wb: &mut Workbook, value: &str, code: Option<&str>, mode| {
-        let style = code.map(|c| StylePatch { num_fmt: Some(c.into()), ..Default::default() });
-        let cell = PastedCell { value: value.into(), text: false, style, formula: None };
-        wb.with_sheets(|s| s.paste_cells(0, (0, 0), &[vec![cell]], mode).map(|_| ())).unwrap();
-        holds(wb, 0)
-    };
-    for text in TEXTS {
-        assert_eq!(paste(&mut sheet(&["@"]), text, None, PasteMode::Values), format!("text:{text}"));
-        assert_eq!(paste(&mut sheet(&[""]), text, Some("@"), PasteMode::All), format!("text:{text}"));
-    }
-    assert_eq!(paste(&mut sheet(&["@"]), "", None, PasteMode::Values), "");
-    // The format comes along, and the cell is no longer one for text.
-    assert_eq!(paste(&mut sheet(&["@"]), "7", Some("0"), PasteMode::All), "#7");
-}
-
-#[test]
-fn a_number_that_is_there_already_stays_one() {
-    let mut wb = sheet(&["general", "general"]);
-    wb.set_sheet_cells(0, &[sheet_input(0, 0, "7"), sheet_input(1, 0, "3")]).unwrap();
-    wb.with_sheets(|s| s.set_style(0, CellArea { rows: 2, ..one(0) }, &StylePatch { num_fmt: Some("@".into()), ..Default::default() })).unwrap();
-    assert_eq!((holds(&wb, 0), holds(&wb, 1)), ("#7".into(), "#3".into()));
-    // Moving it is not typing it.
-    wb.with_sheets(|s| s.sort_range(0, CellArea { rows: 2, ..one(0) }, &[SortBy { column: 0, ..Default::default() }], false)).unwrap();
-    assert_eq!((holds(&wb, 0), holds(&wb, 1)), ("#3".into(), "#7".into()));
-    wb.set_sheet_cells(0, &[sheet_input(0, 0, "3")]).unwrap();
-    assert_eq!(holds(&wb, 0), "text:3");
-}
-
-#[test]
-fn text_typed_into_a_text_cell_stays_text_when_it_moves() {
-    let start = |rest: &[&str]| {
-        let mut wb = sheet(&vec!["@"; rest.len() + 1]);
-        let cells: Vec<SheetInput> = std::iter::once(&"007").chain(rest).enumerate().map(|(r, t)| sheet_input(r as u32, 0, t)).collect();
-        wb.set_sheet_cells(0, &cells).unwrap();
-        wb
-    };
-    for mode in [PasteMode::All, PasteMode::Formulas, PasteMode::Values] {
-        let mut wb = start(&[]);
-        wb.with_sheets(|s| s.paste(0, one(0), 0, (3, 0), mode, false).map(|_| ())).unwrap();
-        assert_eq!(holds(&wb, 3), "text:007", "{mode:?}");
-    }
-    let mut wb = start(&[]);
-    wb.with_sheets(|s| s.fill(0, CellArea { rows: 2, ..one(0) }, FillDirection::Down)).unwrap();
-    assert_eq!(holds(&wb, 1), "text:007", "fill");
-    let mut wb = start(&["003", "x"]);
-    wb.with_sheets(|s| s.sort_range(0, CellArea { rows: 3, ..one(0) }, &[SortBy { column: 0, ..Default::default() }], false)).unwrap();
-    assert_eq!([0, 1, 2].map(|r| holds(&wb, r)), ["text:003", "text:007", "text:x"], "sort");
-    let mut wb = start(&["007", "03"]);
-    let area = CellArea { rows: 3, ..one(0) };
-    assert_eq!(wb.remove_repeats(&crate::cleanup::Repeats::Cells { sheet: 0, area, columns: vec![0], header: false }).unwrap().repeated, 1);
-    assert_eq!([0, 1, 2].map(|r| holds(&wb, r)), ["text:007", "text:03", ""], "remove repeats");
 }

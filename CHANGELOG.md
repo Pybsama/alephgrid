@@ -259,13 +259,10 @@ review did not cover the whole code.
 - **A date typed or pasted into a Table is the date that was meant** (#117). `4/1/27` in a column of dates
   was saved as a day in the year 4, and nothing said so. It is now read as in a cell: 1 April 2027, or
   4 January if the language of the column shows the day first. `2027-01-04` is the same date everywhere.
-  Text that is no date there, such as `13/1/27`, is refused, as `abc` is in a column of numbers. The same
-  goes for dates with a time, and for changes by agents. A date typed into a filter is read the same way.
-  Dates that were saved wrong before are not changed: look for years below 100.
-- **A cell with the format Text keeps what is typed or pasted.** `007` became 7, `15%` became 0.15,
-  `4/1/27` became a date, and long numbers lost digits. They now stay as they are, and so do `TRUE` and
-  phone numbers that begin with `+`. Text that begins with `=` is still a formula. A number that was in
-  the cell before it got the format stays a number until someone types in the cell.
+  Text that is no date there, such as `13/1/27`, is refused, as `abc` is in a column of numbers. So is a
+  time in a column that holds only days: it was left out before. Dates that agents write or add with new
+  rows are read the same way. Dates that earlier versions saved wrong are not changed: look for years
+  below 100.
 - **A value that goes to another cell stays what it is.** Dates and times could become another day, lose
   their seconds or become text when they were copied, cut, filled, sorted or moved to a cell with
   another format. Text such as `13/1/27` or `00123` could become a date or a number. This is also fixed

@@ -371,6 +371,12 @@ impl Workbook {
                 if columns.is_empty() {
                     bail!("name the columns the values go in");
                 }
+                let there = self.columns(&table)?;
+                // Dates are read as those that a person types.
+                let dates: Vec<Option<(bool, bool)>> = columns
+                    .iter()
+                    .map(|c| there.iter().find(|t| t.name.eq_ignore_ascii_case(c)).map_or(Ok(None), |t| self.dates_in(&table, t)))
+                    .collect::<Result<_>>()?;
                 let mut values = Vec::with_capacity(rows.len());
                 for (i, row) in rows.iter().enumerate() {
                     if row.len() != columns.len() {
@@ -378,11 +384,17 @@ impl Workbook {
                     }
                     let cells: Vec<String> = row
                         .iter()
-                        .map(|v| match v {
+                        .enumerate()
+                        .map(|(k, v)| match v {
                             Value::Null => Ok("NULL".to_string()),
                             Value::Bool(b) => Ok(b.to_string().to_uppercase()),
                             Value::Number(n) => Ok(n.to_string()),
-                            Value::String(s) => Ok(lit(s)),
+                            Value::String(s) => match dates[k] {
+                                Some((day_first, time)) => crate::sheets::times::table_date(s, day_first, time).map(|d| lit(&d)).ok_or_else(|| {
+                                    anyhow!("row {}: {s:?} is not {}, which {:?} holds", i + 1, if time { "a date and time" } else { "a date" }, columns[k])
+                                }),
+                                None => Ok(lit(s)),
+                            },
                             other => Err(anyhow!("row {}: values are text, numbers, booleans or null, not {other}", i + 1)),
                         })
                         .collect::<Result<_>>()?;
