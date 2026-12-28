@@ -5,6 +5,7 @@ import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -20,7 +21,20 @@ const run = (cmd, args) => new Promise((ok) => execFile(cmd, args, (e, out) => o
 
 // ------------------------------------------------------------------ the server
 
-/** One server on 127.0.0.1, started and stopped by its own process id. */
+/** Whether anything accepts connections on this port of 127.0.0.1. */
+function answers(port) {
+  return new Promise((ok) => {
+    const s = net.connect({ host: "127.0.0.1", port });
+    s.once("connect", () => (s.destroy(), ok(true)));
+    s.once("error", () => ok(false));
+  });
+}
+
+/**
+ * One server on 127.0.0.1, started and stopped by its own process id. The program binds its
+ * port only after it opened its data, so an answer alone does not say who gave it: `start`
+ * checks that the port was free and that the process it started is the one that listens.
+ */
 export class Server {
   constructor({ bin, port, memory, dataDir, log }) {
     Object.assign(this, { bin, port, memory, dataDir, log, child: null, peak: 0 });
@@ -40,6 +54,8 @@ export class Server {
 
   /** Starts the program and returns the milliseconds until it answers. */
   async start() {
+    if (this.child) throw new Error("the server was started twice");
+    if (await answers(this.port)) throw new Error(`port ${this.port} is in use by another program; nothing was started`);
     fs.mkdirSync(this.dataDir, { recursive: true });
     const log = fs.openSync(this.log, "a");
     const t = now();
@@ -47,10 +63,14 @@ export class Server {
     const child = spawn(this.bin, args, { stdio: ["ignore", log, log] });
     fs.closeSync(log);
     this.child = child;
+    if (child.pid) fs.appendFileSync(`${this.log}.pids`, `${new Date().toISOString()} started ${child.pid}\n`);
     let failed = null;
     child.once("error", (e) => (failed = e));
     for (;;) {
-      if (failed) throw failed;
+      if (failed) {
+        this.child = null; // there is no process to stop
+        throw failed;
+      }
       if (child.exitCode !== null || child.signalCode !== null) throw new Error(`the server exited (${child.exitCode ?? child.signalCode}); see ${this.log}`);
       try {
         this.config = await this.request("GET", "/api/config");
@@ -61,15 +81,24 @@ export class Server {
       }
     }
     const ms = now() - t;
-    fs.appendFileSync(`${this.log}.pids`, `${new Date().toISOString()} started ${child.pid}\n`);
+    const listening = (await run("lsof", ["-nP", "-a", "-p", String(child.pid), `-iTCP:${this.port}`, "-sTCP:LISTEN", "-t"])).trim();
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`another program answered on port ${this.port}; the server that was started has exited; see ${this.log}`);
+    if (listening !== String(child.pid)) throw new Error(`process ${child.pid} answers, but lsof does not show it listening on port ${this.port}`);
     return ms;
   }
 
-  /** Asks this server, and only this process, to stop, and waits for it. */
+  /**
+   * Asks this server, and only this process, to stop, and waits for it. A server that is
+   * already gone is an error: what was measured since then was not measured on it.
+   */
   async stop() {
     const child = this.child;
     this.child = null;
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    if (!child) return;
+    if (child.exitCode !== null || child.signalCode !== null) {
+      fs.appendFileSync(`${this.log}.pids`, `${new Date().toISOString()} exited ${child.pid}\n`);
+      throw new Error(`server ${child.pid} had already exited by itself (${child.exitCode ?? child.signalCode}); see ${this.log}`);
+    }
     const gone = new Promise((r) => child.once("exit", r));
     child.kill("SIGTERM");
     const hard = setTimeout(() => {
@@ -172,10 +201,23 @@ export class Client {
 const field = (s) => (/[",\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s);
 
 export class Results {
-  constructor(file, { rows, label, server }) {
+  /**
+   * A new file. Its first row, `_settings`, holds what decides whether two files can be
+   * compared; its last row, `_end`, says that the harness got to the end.
+   */
+  constructor(file, { rows, label, server, settings }) {
     Object.assign(this, { file, rows, label, server, failed: 0 });
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    if (!fs.existsSync(file)) fs.writeFileSync(file, HEADER + "\n");
+    fs.writeFileSync(file, HEADER + "\n", { flag: "wx" }); // never adds to an older file
+    this.mark("_settings", settings);
+  }
+
+  mark(test, extra) {
+    this.append([new Date().toISOString(), MACHINE, this.rows, this.label, test, 1, 0, 1, "", 0, 0, JSON.stringify(extra), ""]);
+  }
+
+  append(row) {
+    fs.appendFileSync(this.file, row.map((v) => field(String(v))).join(",") + "\n");
   }
 
   /** Times `f`. Its answer, or its error, goes to `write` later, with a checksum. */
@@ -201,8 +243,7 @@ export class Results {
     const error = m.error ? String(m.error).replaceAll("\n", " ").slice(0, 800) : "";
     if (error) this.failed++;
     const note = `load ${os.loadavg()[0].toFixed(1)}; version ${this.server.config?.version ?? "?"}`;
-    const row = [new Date().toISOString(), MACHINE, this.rows, this.label, m.test, m.run, m.ms.toFixed(2), error ? 0 : 1, error, m.peak.toFixed(0), mb, JSON.stringify({ ...(error || !sum ? {} : { checksum: sum }), ...extra }), note];
-    fs.appendFileSync(this.file, row.map((v) => field(String(v))).join(",") + "\n");
+    this.append([new Date().toISOString(), MACHINE, this.rows, this.label, m.test, m.run, m.ms.toFixed(2), error ? 0 : 1, error, m.peak.toFixed(0), mb, JSON.stringify({ ...(error || !sum ? {} : { checksum: sum }), ...extra }), note]);
     console.log(`${new Date().toISOString().slice(11, 19)} ${m.test} #${m.run} ${m.ms.toFixed(1)} ms ${error ? `FAILED ${error}` : (sum ?? "")}`);
   }
 
@@ -220,9 +261,80 @@ export class Results {
         m.error = `check: ${e.message}`;
       }
     }
+    if (!m.error) this.sum = sum;
     await this.write(m, sum, typeof extra === "function" ? (m.error ? {} : extra(m.value)) : extra);
     return m.error ? undefined : m.value;
   }
+}
+
+// ------------------------------------------------------------------ cells of a sheet
+
+/**
+ * The cells of a rectangle of a sheet: the shown text without alignment, and the exact
+ * numbers where the text does not tell them.
+ */
+export async function cells(c, sheet, row_start, row_count, column_start, column_count) {
+  const out = { rows: [], numbers: [], stale: 0 };
+  for (let at = row_start; at < row_start + row_count; at += 1000) {
+    const n = Math.min(1000, row_start + row_count - at);
+    const b = await c.call("sheet_fetch", { sheet, row_start: at, row_count: n, column_start, column_count });
+    out.rows.push(...b.rows.map((r) => r.map((x) => (x ? x[0] : null))));
+    out.numbers.push(...(b.numbers ?? []));
+    out.stale += b.stale?.length ?? 0;
+  }
+  return out;
+}
+
+/** The numbers of one column of `cells`, as exact as the server tells them. */
+export function exactNumbers(area, row_start) {
+  const exact = new Map(area.numbers.map(([row, , n]) => [row, n]));
+  return area.rows.map(([text], i) => exact.get(row_start + i) ?? (text === null ? NaN : Number(text.replaceAll(",", ""))));
+}
+
+/**
+ * Sends a change and waits until every cell of the rectangle `area` has its value. The time
+ * ends with the latest of: the reply, the server's message that nothing waits any more, and,
+ * when cells were old or still changed without such a message, the moment they were first
+ * seen ready. A server that calculates only when cells are read shows it in the time of the
+ * first read, which is told apart (`first_read_ms`).
+ */
+export async function settle(c, area, change) {
+  c.calculating = [];
+  const t = now();
+  await change();
+  const replied = now();
+  const read = async () => {
+    const from = now();
+    const got = await cells(c, ...area);
+    return { stale: got.stale, shown: JSON.stringify([got.rows, got.numbers]), from, at: now(), ms: now() - from };
+  };
+  let seen = await read();
+  const first_read_ms = seen.ms;
+  let ready = seen; // the first read that showed the final values
+  let late = false; // a read showed old cells, or values that changed later, and no message covers it
+  let quiet = seen.at;
+  for (;;) {
+    if (now() - t > 1_800_000) throw new Error("cells still wait after 30 minutes");
+    const last = c.calculating.at(-1);
+    if (last?.[1] > 0) {
+      await sleep(5);
+      quiet = now();
+      if (c.calculating.at(-1)[1] > 0) continue;
+    }
+    const old = seen;
+    if (old.stale === 0 && now() - quiet >= 300) break;
+    await sleep(old.stale ? 10 : 50);
+    seen = await read();
+    if (seen.stale || seen.shown !== old.shown || old.stale) {
+      const told = c.calculating.at(-1);
+      if (!told || old.from > told[0]) late = true;
+      ready = seen;
+      quiet = seen.at;
+    }
+  }
+  const told = c.calculating.at(-1)?.[0] ?? 0;
+  const end = late ? ready.at : Math.max(replied, told);
+  return { ms: end - t, first_read_ms, reply_ms: Math.round(replied - t), background: told > 0, late };
 }
 
 /** Rows of a CSV file as objects. */

@@ -10,10 +10,12 @@
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { COLUMNS, REGIONS, TABLE, ensureData } from "./data.mjs";
-import { Client, Results, Server, checksum, median, now, readCsv, sleep } from "./lib.mjs";
+import { COLUMNS, REGIONS, TABLE, ensureData, fileSha, kinds } from "./data.mjs";
+import { kindsStep } from "./kinds.mjs";
+import { Client, MACHINE, Results, Server, cells, checksum, exactNumbers, median, now, readCsv, settle, sleep } from "./lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WORK = path.join(HERE, ".work");
@@ -54,12 +56,26 @@ class Bench {
     await this.http("DELETE", `/api/trash/${id}`);
   }
 
-  import(workbook, file) {
-    return this.http("POST", `/api/workbooks/${workbook}/import?filename=orders${path.extname(file)}&table=${TABLE}`, { file });
+  import(workbook, file, table = TABLE) {
+    return this.http("POST", `/api/workbooks/${workbook}/import?filename=${table}${path.extname(file)}&table=${table}`, { file });
   }
 
-  export(workbook, format, to) {
-    return this.http("GET", `/api/workbooks/${workbook}/export?format=${format}&spec=${encodeURIComponent(JSON.stringify(spec()))}`, { to });
+  /** Writes a view of a Table to a file: its rows and columns, in the order of the view. */
+  export(workbook, format, to, view = spec()) {
+    return this.http("GET", `/api/workbooks/${workbook}/export?format=${format}&spec=${encodeURIComponent(JSON.stringify(view))}`, { to });
+  }
+
+  /**
+   * Every row of a view in its order, as a hash of its CSV export; `orders` holds the first
+   * column (order_id) of the rows of the first, middle and last page.
+   */
+  async wholeView(change = {}, workbook = this.workbook) {
+    const file = path.join(this.dir, "view.csv");
+    await this.export(workbook, "csv", file, spec(change));
+    const count = (await scan(file)).rows;
+    const got = await scan(file, places(count).map(([, at]) => at));
+    fs.rmSync(file);
+    return got;
   }
 
   async prepare() {
@@ -72,7 +88,15 @@ class Bench {
       await this.remove(id);
     });
     console.log(`data: CSV sha256 ${this.data.csv_sha256.slice(0, 16)}, Parquet sha256 ${this.data.parquet_sha256.slice(0, 16)}`);
-    this.results = new Results(this.o.out, { rows: this.o.rows, label: this.o.label, server: this.server });
+    const { rows, memory, runs, people, seconds, formulas, steps } = this.o;
+    const harness = crypto.createHash("sha256");
+    for (const f of ["steps.mjs", "kinds.mjs", "data.mjs", "lib.mjs"]) harness.update(fs.readFileSync(path.join(HERE, f)));
+    const settings = {
+      rows, memory, runs, people, seconds, formulas, steps, machine: MACHINE,
+      csv_sha256: this.data.csv_sha256, parquet_sha256: this.data.parquet_sha256, kinds_sha256: kinds().sha256,
+      harness_sha256: harness.digest("hex"), program_sha256: await fileSha(this.o.bin), version: this.server.config.version,
+    };
+    this.results = new Results(this.o.out, { rows, label: this.o.label, server: this.server, settings });
   }
 
   /** The workbook the steps work on: the last one imported, or a new one. */
@@ -86,13 +110,14 @@ class Bench {
    * A restarted server and one connection with the Table open and its first page read, as a
    * person has it. Every run starts here, so nothing the server kept from an earlier run
    * makes a later one look fast. (The operating system still has the files in memory.)
+   * With `read` false the first page is left for the step to read.
    */
-  async fresh() {
+  async fresh(read = true) {
     await this.server.stop();
     const started = await this.server.start();
     const c = await this.connect();
     const view = await c.call("open_view", { spec: spec() });
-    await c.call("fetch", { view_id: view.view_id, row_start: 0, row_count: PAGE });
+    if (read) await this.page(c, view, 0);
     return { c, view, started };
   }
 
@@ -104,24 +129,32 @@ class Bench {
   }
 
   /**
-   * The whole Table as a value: the row count, a sum over a hash of every row's values
-   * (which rows there are, whatever the order), and three full pages (the order). Records
-   * added by a step get new ids each time, also after an undo, so an id past the imported
-   * rows counts from the first added one.
+   * The whole Table as a value: the row count, the columns and their types, a hash of every
+   * row in the order of the Table, and the ids and cells of three pages. Records added by a
+   * step get new ids each time, also after an undo, so an id past the imported rows counts
+   * from the first added one.
    */
-  async tableState(c) {
-    const text = COLUMNS.map((n) => `coalesce(CAST(${n} AS VARCHAR), '~')`).join(", ");
-    const q = await c.call("query", { sql: `SELECT count(*) AS n, CAST(sum(md5_number_lower(concat_ws('|', ${text}))) AS VARCHAR) AS h FROM ${TABLE}` });
+  async tableState(c, workbook = this.workbook) {
     const view = await c.call("open_view", { spec: spec() });
     const { rows } = this.o;
     const added = view.row_count > rows ? (await this.page(c, view, rows, 1)).ids[0] : 0;
-    const pages = [];
-    for (const [, at] of places(view.row_count)) {
-      const p = await this.page(c, view, at);
-      pages.push({ ids: p.ids.map((id) => (id < rows ? id : `new ${id - added}`)), rows: p.rows });
-    }
+    const pages = await this.pages(c, view);
     await c.call("close_view", { view_id: view.view_id });
-    return { count: view.row_count, values: q.rows, columns: view.columns.map((x) => [x.name, x.sql_type]), pages };
+    const whole = await this.wholeView({}, workbook);
+    samePlaces(pages, whole, view.row_count);
+    return {
+      count: view.row_count,
+      sha: whole.sha,
+      columns: view.columns.map((x) => [x.name, x.sql_type]),
+      pages: pages.map((p) => ({ ids: p.ids.map((id) => (id < rows ? id : `new ${id - added}`)), rows: p.rows })),
+    };
+  }
+
+  /** The first, middle and last page of a view. */
+  async pages(c, view) {
+    const out = [];
+    for (const [, at] of places(view.row_count)) out.push(await this.page(c, view, at));
+    return out;
   }
 
   /** Takes back the caller's latest step, outside any timing. */
@@ -135,42 +168,44 @@ class Bench {
   }
 }
 
-/** The shown cells of a rectangle of a sheet, without their alignment. */
-async function cells(c, sheet, row_start, row_count, column_start, column_count) {
-  const out = [];
-  for (let at = row_start; at < row_start + row_count; at += 1000) {
-    const n = Math.min(1000, row_start + row_count - at);
-    const b = await c.call("sheet_fetch", { sheet, row_start: at, row_count: n, column_start, column_count });
-    out.push({ rows: b.rows.map((r) => r.map((x) => (x ? x[0] : null))), stale: b.stale?.length ?? 0 });
+/**
+ * Reads a CSV file of the big Table: a hash of every byte, the row count, and the first
+ * column of the hundred rows from each place in `at`. No value of that Table has a line break.
+ */
+async function scan(file, at = []) {
+  const sha = crypto.createHash("sha256");
+  const orders = at.map(() => []);
+  let row = -1; // the header
+  let rest = Buffer.alloc(0);
+  for await (const part of fs.createReadStream(file, { highWaterMark: 1 << 20 })) {
+    sha.update(part);
+    const text = rest.length ? Buffer.concat([rest, part]) : part;
+    let start = 0;
+    for (let end = text.indexOf(10); end >= 0; end = text.indexOf(10, start)) {
+      at.forEach((from, i) => {
+        if (row >= from && row < from + PAGE) orders[i].push(Number(text.subarray(start, text.indexOf(44, start)).toString()));
+      });
+      row++;
+      start = end + 1;
+    }
+    rest = text.subarray(start);
   }
-  return { rows: out.flatMap((b) => b.rows), stale: out.reduce((s, b) => s + b.stale, 0) };
+  if (rest.length) throw new Error("the file does not end with a line break");
+  return { rows: row, sha: sha.digest("hex"), orders };
 }
 
-/**
- * Sends a change and waits until every cell of the rectangle has its value. The time ends
- * with the reply, or with the server's last message that nothing waits any more.
- */
-async function settle(c, area, change) {
-  c.calculating = [];
-  const t = now();
-  await change();
-  const replied = now();
-  for (;;) {
-    // A calculation in the background is announced shortly after the reply.
-    await sleep(150);
-    const last = c.calculating.at(-1);
-    if (last && last[1] > 0) {
-      if (now() - t > 1_800_000) throw new Error("cells still wait after 30 minutes");
-      continue;
-    }
-    if ((await cells(c, ...area)).stale === 0 && c.calculating.at(-1) === last) {
-      const reply_ms = Math.round(replied - t);
-      return { ms: Math.max(replied, last?.[0] ?? 0) - t, reply_ms, background: Boolean(last) };
-    }
-  }
+/** Pages read over the WebSocket must hold the same orders as the export of the same view. */
+function samePlaces(pages, whole, count) {
+  if (whole.rows !== count) throw new Error(`the view has ${count} rows, its export ${whole.rows}`);
+  pages.forEach((p, i) => {
+    if (checksum(p.rows.map((x) => x[0])) !== checksum(whole.orders[i])) throw new Error(`the ${places(count)[i][0]} page and the export of the view hold other rows`);
+  });
 }
 
 // ------------------------------------------------------------------ the steps
+
+/** About 5% of the rows. */
+const RETURNED = [{ column: "status", op: "eq", value: "returned" }];
 
 const STEPS = {
   import_csv: (b) => importFile(b, "import_csv", b.data.csv),
@@ -178,7 +213,7 @@ const STEPS = {
 
   async pages(b) {
     await b.runs(async (r) => {
-      const { c, view } = await b.fresh();
+      const { c, view } = await b.fresh(false);
       for (const [name, at] of places(view.row_count)) await b.results.step(`fetch_plain_${name}`, r, () => b.page(c, view, at), checksum);
       c.close();
     });
@@ -191,9 +226,8 @@ const STEPS = {
   },
 
   async filters(b) {
-    const filters = [{ column: "status", op: "eq", value: "returned" }]; // about 5% of the rows
-    await viewStep(b, "filter_5pct", { filters });
-    await viewStep(b, "filter_and_sort", { filters, sort: [{ column: "amount", desc: true }] });
+    await viewStep(b, "filter_5pct", { filters: RETURNED });
+    await viewStep(b, "filter_and_sort", { filters: RETURNED, sort: [{ column: "amount", desc: true }] });
   },
 
   async sql(b) {
@@ -214,10 +248,10 @@ const STEPS = {
       const { c } = await b.fresh();
       const sheet = await c.call("sheet_create", { name: "pivots" });
       await b.results.step("pivot_region_status", r, () => c.call("pivot_create", { sheet: sheet.index, row: 0, column: 0, spec: pivot }), async () => {
-        const shown = (await cells(c, sheet.index, 0, 15, 0, 8)).rows;
+        const { rows: shown, numbers } = await cells(c, sheet.index, 0, 15, 0, 8);
         // Eight regions, four statuses and the totals.
         if (shown.flat().filter((x) => x !== null).length < 9 * 5) throw new Error(`the pivot table is not filled: ${JSON.stringify(shown).slice(0, 200)}`);
-        return checksum(shown);
+        return checksum([shown, numbers]);
       });
       await c.call("sheet_delete", { sheet: sheet.index });
       c.close();
@@ -227,6 +261,14 @@ const STEPS = {
   async edit(b) {
     const row = Math.floor(b.o.rows / 2);
     await changeAndUndo(b, "edit_one_cell", (c, view) => c.call("edit", { view_id: view.view_id, edits: [{ row, column: "amount", value: "12.5" }] }));
+  },
+
+  async view_edits(b) {
+    const byAmount = [{ column: "amount", desc: true }];
+    // The largest amount in the Table is below 10,000: the row moves to the top.
+    await editInView(b, "edit_in_sorted_view", { sort: byAmount }, { column: "amount", value: "99999.5" });
+    // The row no longer passes the filter.
+    await editInView(b, "edit_in_filtered_view", { filters: RETURNED }, { column: "status", value: "delivered" });
   },
 
   async insert(b) {
@@ -248,26 +290,25 @@ const STEPS = {
         const file = path.join(b.dir, `export.${format}`);
         let rows;
         await b.results.step(`export_${format}`, r, () => b.export(b.workbook, format, file), async () => {
-          let text = file;
+          let text = file, columns = null;
           if (format === "parquet") {
             // Node cannot read Parquet by itself. The server reads the file back into a new
-            // workbook and writes it as CSV; that text is what is hashed.
+            // workbook and writes it as CSV; that text is what is hashed. CSV has no types, so
+            // the columns of the new Table are hashed too.
             const id = await b.create("read back");
             await b.import(id, file);
+            const c = await b.connect(id);
+            columns = (await c.call("open_view", { spec: spec() })).columns.map((x) => [x.name, x.sql_type]);
+            c.close();
             text = path.join(b.dir, "readback.csv");
             await b.export(id, "csv", text);
             await b.remove(id);
           }
-          const sha = crypto.createHash("sha256");
-          let lines = 0;
-          for await (const part of fs.createReadStream(text, { highWaterMark: 1 << 20 })) {
-            sha.update(part);
-            for (let i = part.indexOf(10); i >= 0; i = part.indexOf(10, i + 1)) lines++;
-          }
-          rows = lines - 1; // the header
+          const whole = await scan(text);
+          rows = whole.rows;
           if (rows !== b.o.rows) throw new Error(`the file has ${rows} rows, not ${b.o.rows}`);
           if (text !== file) fs.rmSync(text);
-          return checksum([rows, sha.digest("hex")]);
+          return checksum([rows, whole.sha, columns]);
         }, () => ({ rows, bytes: fs.statSync(file).size }));
         fs.rmSync(file, { force: true });
       });
@@ -278,6 +319,7 @@ const STEPS = {
     for (const k of b.o.formulas) await b.runs((r) => formulaRun(b, k, r));
   },
 
+  kinds: (b) => kindsStep(b),
   mcp: agentSteps,
   people: peopleStep,
   open: openStep,
@@ -293,7 +335,7 @@ async function importFile(b, test, file) {
     const id = await b.create("orders");
     await b.results.step(test, r, () => b.import(id, file), async () => {
       const c = await b.connect(id);
-      const state = await b.tableState(c);
+      const state = await b.tableState(c, id);
       c.close();
       if (state.count !== b.o.rows) throw new Error(`${state.count} rows were imported, not ${b.o.rows}`);
       return checksum(state);
@@ -307,7 +349,8 @@ async function importFile(b, test, file) {
  *
  * Many rows have the same amount or product. That is not a free order: the engine promises
  * that ties keep the order of the Table (reads.rs, "Ties keep display order"), so the
- * checksum is strict and a change in the order of ties shows.
+ * checksum is strict and a change in the order of ties shows. It covers every row: the view is
+ * exported afterwards, outside the timing, and the pages must be where the export has them.
  */
 async function viewStep(b, test, change) {
   await b.runs(async (r) => {
@@ -318,12 +361,57 @@ async function viewStep(b, test, change) {
       return c.close();
     }
     const rows = m.value.row_count;
-    const ids = [];
-    for (const [name, at] of places(rows)) {
-      const p = await b.results.step(`fetch_${test}_${name}`, r, () => b.page(c, view, at), checksum);
-      ids.push(p?.ids ?? "failed");
+    const pages = [];
+    for (const [name, at] of places(rows)) pages.push(await b.results.step(`fetch_${test}_${name}`, r, () => b.page(c, view, at), checksum));
+    let sum;
+    try {
+      if (pages.includes(undefined)) throw new Error("a page of the view failed");
+      const whole = await b.wholeView(change);
+      samePlaces(pages, whole, rows);
+      sum = checksum([rows, whole.sha, pages.map((p) => p.ids)]);
+    } catch (e) {
+      m.error = `check: ${e.message}`;
     }
-    await b.results.write(m, checksum([rows, ids]), { rows });
+    await b.results.write(m, sum, { rows });
+    c.close();
+  });
+}
+
+/**
+ * Changes a cell in the middle page of an open sorted or filtered view, so that the row
+ * belongs somewhere else. The open view keeps its arrangement until it is sorted or filtered
+ * again: that is how the product works, and the checksum holds its page as it is then. A view
+ * opened after the change, its export, and both again after a restart must agree on every row.
+ */
+async function editInView(b, test, change, { column, value }) {
+  await b.runs(async (r) => {
+    let { c, view } = await b.fresh();
+    const before = checksum(await b.tableState(c));
+    view = await c.call("update_view", { view_id: view.view_id, spec: spec(change) });
+    const middle = Math.floor(view.row_count / 2);
+    const record = (await b.page(c, view, middle)).ids[0];
+    const look = async () => {
+      const again = await c.call("open_view", { spec: spec(change) });
+      const pages = await b.pages(c, again);
+      const whole = await b.wholeView(change);
+      samePlaces(pages, whole, again.row_count);
+      return { pages, whole, count: again.row_count };
+    };
+    const done = await b.results.step(test, r, () => c.call("edit", { view_id: view.view_id, edits: [{ row: 0, record, column, value }] }), async () => {
+      const open = await b.page(c, view, middle);
+      const { row_count } = await c.call("view_info", { view_id: view.view_id });
+      const fresh = await look();
+      if (change.sort && fresh.pages[0].ids[0] !== record) throw new Error("the changed row is not the first of a new sort");
+      if (change.filters && fresh.count !== view.row_count - 1) throw new Error("the changed row is still in a new filter");
+      c.close();
+      ({ c } = await b.fresh());
+      if (checksum(await look()) !== checksum(fresh)) throw new Error("the view is another one after a restart");
+      return checksum([open, row_count, fresh]);
+    });
+    if (done) {
+      await b.undo(c);
+      if (checksum(await b.tableState(c)) !== before) throw new Error(`${test}: the undo did not bring the Table back`);
+    }
     c.close();
   });
 }
@@ -354,7 +442,9 @@ async function changeAndUndo(b, test, change, difference = 0) {
 /**
  * `k` SUMIFS with three conditions on a new sheet: enter them, change a cell of the summed
  * column, change the input cell all of them read. Each is timed until every cell has its
- * value, and every value is checked against a query. Then all of it is taken back.
+ * value, and every value is checked against a query. The first read of the cells after the
+ * change is a row of its own (`…_first_read`): a server that calculates when cells are read
+ * would hide the work there. Then all of it is taken back.
  */
 async function formulaRun(b, k, r) {
   const { c, view } = await b.fresh();
@@ -368,22 +458,27 @@ async function formulaRun(b, k, r) {
   await c.call("sheet_set", { sheet, inputs });
   const area = [sheet, 1, k, 2, 1];
   const check = (region) => async () => {
-    const shown = (await cells(c, ...area)).rows.map((x) => x[0]);
+    const got = await cells(c, ...area);
     const right = new Map((await c.call("query", { sql: `SELECT product, quantity, sum(amount) FROM ${TABLE} WHERE region = '${region}' GROUP BY 1, 2`, limit: 10_000 })).rows.map(([p, q, sum]) => [`${p} ${q}`, Number(sum)]));
-    shown.forEach((text, i) => {
+    exactNumbers(got, 1).forEach((n, i) => {
       const want = right.get(`${pairs[i][0]} ${pairs[i][1]}`) ?? 0;
-      if (text === null || Number(String(text).replaceAll(",", "")) !== want) throw new Error(`formula ${i + 1} shows ${text}, a query says ${want}`);
+      if (n !== want) throw new Error(`formula ${i + 1} shows ${got.rows[i][0]}, a query says ${want}`);
     });
-    return checksum(shown);
+    return checksum([got.rows, got.numbers]);
   };
-  const extra = (o) => ({ reply_ms: o.reply_ms, background: o.background });
+  const timed = async (name, change, region) => {
+    const done = await b.results.step(`sumifs${k}_${name}`, r, () => settle(c, area, change), check(region), (o) => ({ reply_ms: o.reply_ms, background: o.background, late: o.late }));
+    // The values were read again and checked above; the first read may still show old ones.
+    if (done) await b.results.write({ test: `sumifs${k}_${name}_first_read`, run: r, ms: done.first_read_ms, peak: 0 }, b.results.sum);
+    return done;
+  };
   const formulas = pairs.map((_, i) => ({ row: i + 1, column: 2, value: `=SUMIFS(${TABLE}[amount],${TABLE}[region],$E$1,${TABLE}[product],A${i + 2},${TABLE}[quantity],B${i + 2})` }));
-  await b.results.step(`sumifs${k}_enter`, r, () => settle(c, area, () => c.call("sheet_set", { sheet, inputs: formulas })), check(from), extra);
+  await timed("enter", () => c.call("sheet_set", { sheet, inputs: formulas }), from);
   // The first order the first formula adds up.
   const row = Number(pairs[0][2]) - 1;
-  const edited = await b.results.step(`sumifs${k}_table_cell_edit`, r, () => settle(c, area, () => c.call("edit", { view_id: view.view_id, edits: [{ row, column: "amount", value: "1000000" }] })), check(from), extra);
+  const edited = await timed("table_cell_edit", () => c.call("edit", { view_id: view.view_id, edits: [{ row, column: "amount", value: "1000000" }] }), from);
   if (edited) await settle(c, area, () => b.undo(c));
-  await b.results.step(`sumifs${k}_shared_input_edit`, r, () => settle(c, area, () => c.call("sheet_set", { sheet, inputs: [{ row: 0, column: 4, value: to }] })), check(to), extra);
+  await timed("shared_input_edit", () => c.call("sheet_set", { sheet, inputs: [{ row: 0, column: 4, value: to }] }), to);
   await c.call("sheet_delete", { sheet });
   c.close();
 }
@@ -404,7 +499,7 @@ async function agent(b, name) {
 const operation = () => crypto.randomUUID();
 
 async function agentSteps(b) {
-  const { c, view } = await b.fresh();
+  let { c, view } = await b.fresh();
   const tool = await agent(b, "bench");
   const workbook = b.workbook;
   const home = (await c.call("sheets")).find((s) => s.tables?.length).name; // the sheet the Table is on
@@ -416,6 +511,8 @@ async function agentSteps(b) {
     if (o.status !== status) throw new Error(`status ${o.status}, not ${status}: ${JSON.stringify(o).slice(0, 300)}`);
   };
   await b.runs(async (r) => {
+    c.close();
+    ({ c, view } = await b.fresh());
     await b.results.step("mcp_describe_workbook", r, () => tool("describe_workbook", { workbook }), (o) => checksum(described(o)));
     await b.results.step("mcp_run_query", r, () => tool("run_query", { workbook, sql: `SELECT region, status, count(*) AS n, sum(amount) AS total FROM ${TABLE} GROUP BY 1, 2 ORDER BY 1, 2`, wait_seconds: 60 }), (o) => {
       if (o.rows?.length !== 32) throw new Error(`no complete result: ${JSON.stringify(o).slice(0, 300)}`);
@@ -600,8 +697,9 @@ function usage(problem) {
 
 async function main(o) {
   if (!o.out) usage("--out is needed");
+  if (fs.existsSync(o.out)) usage(`${o.out} exists; every run of the harness needs a new file`);
   const b = new Bench(o);
-  const stop = () => void b.server.stop().finally(() => process.exit(130));
+  const stop = () => void b.server.stop().catch((e) => console.error(e.message)).finally(() => process.exit(130));
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   let failed = 1;
@@ -617,9 +715,11 @@ async function main(o) {
         await b.results.write({ test: `${name}_stopped`, run: 1, ms: 0, error: e.stack ?? e.message, peak: 0 });
       }
     }
+    await b.server.stop(); // fails when the server has gone by itself
+    b.results.mark("_end", { failed: b.results.failed });
     failed = b.results.failed;
   } finally {
-    await b.server.stop();
+    await b.server.stop().catch((e) => console.error(e.message));
     const pids = `${b.server.log}.pids`;
     if (fs.existsSync(pids)) {
       const lines = fs.readFileSync(pids, "utf8").trim().split("\n");
@@ -631,13 +731,48 @@ async function main(o) {
   return failed ? 1 : 0;
 }
 
+/** The program must not measure a server it did not start, nor go on without its own. */
+async function selftestServer(o, dir, must) {
+  const make = (name, bin) => new Server({ bin, port: o.port, memory: o.memory, dataDir: path.join(dir, name), log: path.join(dir, `${name}.log`) });
+  const problem = (p) => p.then(() => "no error", (e) => e.message);
+  const other = http.createServer((_, res) => res.end("{}"));
+  const listen = () => new Promise((ok) => other.listen(o.port, "127.0.0.1", ok));
+  const close = () => new Promise((ok) => (other.close(ok), other.closeAllConnections()));
+
+  await listen();
+  const busy = make("busy", o.bin);
+  const refused = await problem(busy.start());
+  must(/in use by another program/.test(refused) && !busy.child, "a port in use is refused before the start", refused);
+  await close();
+
+  // Stands for a program that is still opening its data while another one takes the port.
+  const slow = path.join(dir, "slow.sh");
+  fs.writeFileSync(slow, "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+  const waiting = make("waiting", slow);
+  const starting = problem(waiting.start());
+  await sleep(300);
+  await listen();
+  const foreign = await starting;
+  await close();
+  await waiting.stop();
+  must(/does not show it listening/.test(foreign), "an answer from another program is refused", foreign);
+
+  const gone = make("gone", o.bin);
+  await gone.start();
+  const exited = new Promise((ok) => gone.child.once("exit", ok));
+  gone.child.kill("SIGTERM");
+  await exited;
+  const stopped = await problem(gone.stop());
+  must(/had already exited/.test(stopped), "a server that exited by itself is noticed", stopped);
+}
+
 /**
  * Checks the harness itself: a tiny Table through every step, twice. Both files must have
- * equal checksums, and compare.mjs must notice a changed result and a slower step.
+ * equal checksums, and compare.mjs must refuse files that were spoiled in different ways.
  */
-function selftest(o) {
+async function selftest(o) {
   const dir = fs.mkdtempSync(path.join((fs.mkdirSync(WORK, { recursive: true }), WORK), "selftest-"));
-  const node = (...a) => spawnSync(process.execPath, a, { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" });
+  const node = (...a) => spawnSync(process.execPath, a, { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
   const compare = (...a) => node(path.join(HERE, "compare.mjs"), ...a);
   const must = (ok, what, detail = "") => {
     console.log(`${ok ? "ok" : "NOT OK"}  ${what}`);
@@ -645,30 +780,52 @@ function selftest(o) {
     if (detail) console.log(detail);
     process.exit(1);
   };
+  await selftestServer(o, dir, must);
   const files = ["one", "two"].map((n) => path.join(dir, `${n}.csv`));
+  const steps = (out) => node(fileURLToPath(import.meta.url), "--bin", o.bin, "--port", String(o.port), "--memory", o.memory, "--rows", "10000", "--runs", "2", "--people", "3", "--seconds", "20", "--label", "selftest", "--data", path.join(dir, "data"), "--out", out);
   for (const out of files) {
-    const p = node(fileURLToPath(import.meta.url), "--bin", o.bin, "--port", String(o.port), "--memory", o.memory, "--rows", "10000", "--runs", "2", "--people", "3", "--seconds", "20", "--label", "selftest", "--data", path.join(dir, "data"), "--out", out);
-    must(p.status === 0, `every step ran (${path.basename(out)})`, p.stdout);
+    const p = steps(out);
+    must(p.status === 0, `every step ran (${path.basename(out)})`, p.stdout + p.stderr);
   }
+  const again = steps(files[0]);
+  must(again.status === 2 && /exists/.test(again.stderr), "a result file that exists is refused", again.stderr);
   const same = compare(...files, "--slower", "1000000");
   console.log(same.stdout);
   must(same.status === 0, "two runs give equal checksums");
-  // The same file with one changed checksum, and with one slower step, must not pass.
+
   const text = fs.readFileSync(files[0], "utf8");
-  const spoil = (name, changed) => {
-    fs.writeFileSync(path.join(dir, name), changed);
-    return compare(files[0], path.join(dir, name)).status;
-  };
-  must(spoil("same.csv", text) === 0, "a file equals itself");
+  const lines = text.split("\n");
   const sum = JSON.parse(readCsv(files[0]).find((x) => x.test === "sort_amount").extra).checksum;
-  must(spoil("changed.csv", text.replaceAll(sum, "0000000000000000")) === 1, "a changed result is noticed");
-  must(spoil("slow.csv", text.replace(/^(.*,export_csv,\d+,)([\d.]+)/gm, (_, a, v) => a + (v * 1.3).toFixed(2))) === 1, "a step that got 30% slower is noticed");
-  must(spoil("missing.csv", text.split("\n").filter((l) => !l.includes(",export_csv,")).join("\n")) === 1, "a missing step is noticed");
+  /** Changes the lines of one step; `f` gets a line and its number among them. */
+  const step = (name, f) => {
+    let n = 0;
+    return lines.map((l) => (l.includes(`,${name},`) ? f(l, n++) : l)).filter((l) => l !== null).join("\n");
+  };
+  const noSum = (l) => l.replace(/""checksum"":""[0-9a-f]+"",?/, "");
+  const spoil = (what, changed, says, before = text) => {
+    const [a, b] = ["before", "after"].map((n) => path.join(dir, `spoiled-${n}.csv`));
+    fs.writeFileSync(a, before);
+    fs.writeFileSync(b, changed);
+    const p = compare(a, b);
+    must(changed !== text && p.status === 1 && says.test(p.stdout) && !p.stdout.includes("every checksum is equal"), what, p.stdout);
+  };
+  must(compare(files[0], files[0]).status === 0, "a file equals itself");
+  spoil("a changed result is noticed", text.replaceAll(sum, "0000000000000000"), /sort_amount: DIFFERENT/);
+  spoil("a step that got 30% slower is noticed", text.replace(/^(.*,export_csv,\d+,)([\d.]+)/gm, (_, a, v) => a + (v * 1.3).toFixed(2)), /export_csv: 30% slower/);
+  spoil("a missing step is noticed", step("export_csv", () => null), /export_csv: MISSING/);
+  spoil("a failed row is noticed", step("export_csv", (l, n) => (n ? l : l.replace(/(,export_csv,1,[\d.]+,)1,,/, "$10,it broke,"))), /export_csv: FAILED runs: 0 before, 1 after/);
+  spoil("another number of runs is noticed", step("export_csv", (l, n) => (n ? null : l)), /export_csv: RUNS: 2 before, 1 after/);
+  spoil("too few runs in both files are noticed", step("export_csv", (l, n) => (n ? null : l)), /export_csv: RUNS: 1 before, 1 after/, step("export_csv", (l, n) => (n ? null : l)));
+  spoil("a missing checksum is noticed", step("export_csv", noSum), /export_csv: NO CHECKSUM/);
+  spoil("a checksum missing in both files is noticed", step("export_csv", noSum), /export_csv: NO CHECKSUM/, step("export_csv", noSum));
+  spoil("other settings are noticed", text.replace(/(""memory"":"")/, "$1other "), /other settings: memory/);
+  spoil("other data is noticed", text.replace(/(""csv_sha256"":"")..../, "$1zzzz"), /other settings: csv_sha256/);
+  spoil("a run that did not end is noticed", step("_end", () => null), /did not get to the end/);
   fs.rmSync(dir, { recursive: true, force: true });
   console.log("selftest passed");
   return 0;
 }
 
 const argv = process.argv.slice(2);
-const code = argv[0] === "selftest" ? selftest(options(argv.slice(1))) : await main(options(argv));
+const code = argv[0] === "selftest" ? await selftest(options(argv.slice(1))) : await main(options(argv));
 process.exit(code);
