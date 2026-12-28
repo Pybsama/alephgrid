@@ -81,6 +81,55 @@ export function writeCsv(file, rows) {
   return { bytes, sha256: sha.digest("hex") };
 }
 
+// ------------------------------------------------------------------ the second Table
+
+/** The columns of the small Table and their types in the engine. `dec` is typed by a query. */
+export const KINDS = { key: "BIGINT", big: "BIGINT", grp: "VARCHAR", label: "VARCHAR", num: "DOUBLE", dec: "DECIMAL(18,2)", day: "DATE", at: "TIMESTAMP", flag: "BOOLEAN" };
+export const KINDS_ROWS = 3000;
+
+/**
+ * A small Table with the values the big one lacks: empty cells in every kind of column,
+ * negative numbers, cents that a DOUBLE does not hold exactly, integers beyond 2^53, equal
+ * values, text with commas, quotes, line breaks, other alphabets and 20,000 characters. No
+ * column is in order. Returns the rows as the server must send them, and the CSV text.
+ */
+export function kinds() {
+  const rand = prng(SEED + 1);
+  const int = (n) => Math.floor(rand() * n);
+  const pick = (list) => list[int(list.length)];
+  const keys = Array.from({ length: KINDS_ROWS }, (_, i) => i + 1);
+  for (let i = keys.length - 1; i > 0; i--) {
+    const j = int(i + 1);
+    [keys[i], keys[j]] = [keys[j], keys[i]];
+  }
+  const odd = ["a, b", 'say "hi"', "line one\nline two", "Ærø", "élan", "Élan", "žluťoučký kůň", "東京, 日本", "नमस्ते", "😀 ok", "it's", "=1+1", "-5", " space before", "NULL", "semi;colon", "tab\there", "back\\slash"];
+  const groups = ["b", "A", "a", "é", "Z", "zz", "Ω"];
+  const two = (n) => String(n).padStart(2, "0");
+  const rows = keys.map((key, i) => {
+    const empty = () => int(12) === 0;
+    const cents = () => int(200_001) - 100_000;
+    let label = empty() ? null : `${pick(odd)} ${int(900)}`;
+    if (i % 600 === 7) label = `long ${i} ${"wörd, ".repeat(3300)}end`;
+    const day = `20${two(20 + int(6))}-${two(1 + int(12))}-${two(1 + int(28))}`;
+    return [
+      key,
+      empty() ? null : String((int(2) ? 1n : -1n) * (2n ** 60n + BigInt(int(1000)))),
+      empty() ? null : pick(groups),
+      label,
+      empty() ? null : cents() / 100,
+      empty() ? null : (cents() / 100).toFixed(2),
+      empty() ? null : day,
+      empty() ? null : `${day} ${two(int(24))}:${two(int(60))}:${two(1 + int(59))}`,
+      empty() ? null : int(2) === 1,
+    ];
+  });
+  const cell = (v) => (v === null ? "" : /[",\n]/.test(String(v)) || /^\s/.test(String(v)) ? `"${String(v).replaceAll('"', '""')}"` : String(v));
+  const csv = `${Object.keys(KINDS).join(",")}\n${rows.map((r) => r.map(cell).join(",")).join("\n")}\n`;
+  return { rows, csv, sha256: crypto.createHash("sha256").update(csv).digest("hex") };
+}
+
+// ------------------------------------------------------------------ files
+
 /**
  * The CSV and Parquet files for this row count, made when they are missing. The program
  * writes the Parquet file (`toParquet(csv, parquet)`); it is kept, so that a "before" and an
