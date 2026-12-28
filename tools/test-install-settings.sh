@@ -197,6 +197,7 @@ ok "upgrade: the unit still fits the data folder" cmp "$unit" "$tmp/unit.first"
 ok "upgrade: the address is the kept one" has "$out" "running at https://grid.example.com"
 ok "upgrade: new program" same "$("$root/usr/bin/alephgrid")" "alephgrid 9.0.1"
 ok "upgrade: says kept" has "$out" "kept the settings in $env; none changed"
+ok "upgrade: restarts the service" has "$(cat "$tmp/calls")" "systemctl restart alephgrid"
 
 install 9.0.1 --port 9000
 sed 's/^ALEPHGRID_PORT=.*/ALEPHGRID_PORT=9000/' "$tmp/env.before" > "$tmp/env.after"

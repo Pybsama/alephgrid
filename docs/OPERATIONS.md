@@ -204,9 +204,7 @@ Options: `--auth`, `--host`, `--port`, `--public-url`, `--data-dir`, `--backup-d
 - **Linux:** it keeps `/etc/alephgrid/alephgrid.env`, with your comments and the lines you added. An
   option you give changes only its own setting, or adds it if it is missing. `--backup-every off`
   and `--public-url ""` remove theirs. The script says which settings it changed. The unit file is
-  written new, so give `--user` and `--prefix` again if you used them. Run
-  `sudo systemctl restart alephgrid` afterwards, so that a service that was already running uses the
-  new version and settings.
+  written new, so give `--user` and `--prefix` again if you used them. The service is restarted.
 - **macOS:** the settings are in the plist, which is written new from the options of this run. Give
   all your options again. The service is restarted.
 

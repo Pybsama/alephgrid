@@ -17,6 +17,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - **Running the install script again keeps your settings on Linux** (#248). It wrote the settings file new
   from the options of that run, and lines added by hand were lost. Now it changes only the settings you
   name with an option, and says which.
+- **Upgrading with the install script restarts the service on Linux** (#251). A service that was already
+  running kept the old version until someone restarted it by hand.
 
 ## 0.6.0 - 2026-12-27
 

@@ -440,13 +440,14 @@ ReadWritePaths=$data_dir $backup_dir
 WantedBy=multi-user.target
 EOF
   run $sudo systemctl daemon-reload
-  run $sudo systemctl enable --now alephgrid
+  run $sudo systemctl enable alephgrid
+  # restart, not "enable --now": a service that is already running must load the new version.
+  run $sudo systemctl restart alephgrid
   say "${dry:-}Alephgrid is running at $url"
   if [ "$auth" = accounts ]; then
     echo "    First start: open $url/setup with the one-time code from:"
     echo "      sudo journalctl -u alephgrid | grep -i 'setup code'"
   fi
-  [ $keep = no ] || echo "    If it was running before, load the new version and settings: sudo systemctl restart alephgrid"
   echo "    Logs: journalctl -u alephgrid -f · settings: $settings"
   echo "    Backups: $backup_dir (check them: alephgrid backup verify $backup_dir)"
   [ "$host" = 127.0.0.1 ] && echo "    It listens on this machine only; put a TLS proxy in front (docs/OPERATIONS.md) or pass --host 0.0.0.0."
