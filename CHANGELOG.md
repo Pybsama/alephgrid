@@ -4,6 +4,15 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 the storage format; such versions migrate workbooks on open and keep the old file (see
 docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
+## Unreleased
+
+### Fixed
+
+- **The log says why a sign-in behind an HTTPS proxy is refused** (#250). Without `--public-url`, or with
+  `http://` in it, people saw only "Requests from other sites are refused". The log now has a warning
+  with the address that came, the addresses the server accepts, and the option. A refused host name
+  gets one too. The message in the browser points to the log and names no address.
+
 ## 0.6.0 - 2026-12-27
 
 This release fills in the everyday spreadsheet tools: pivot tables on a sheet, printing, what-if

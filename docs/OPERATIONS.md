@@ -165,7 +165,8 @@ counts, metrics, and recent log lines.
 It never holds passwords, tokens, the SSO client secret or client id, the metrics token,
 session cookies or emails. Outside the log lines it holds no workbook, space, user or file
 names or ids, cell values, SQL text or paths. Log lines are copied as written (never request
-bodies, headers or query strings) with configured secrets, `agt_`/`agc_` tokens, cookies,
+bodies, headers or query strings; the address in a warning about a refused `Host` or `Origin`
+reads `[address]`) with configured secrets, `agt_`/`agc_` tokens, cookies,
 bearer credentials, emails and the data directory's path cut out. They keep request paths and
 workbook ids, which match your own log; a line can name a file given to `alephgrid` on its
 command line, and an engine error quoted in a warning can name a value (see [Logs](#logs)).
