@@ -4,6 +4,20 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 the storage format; such versions migrate workbooks on open and keep the old file (see
 docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
+## Unreleased
+
+### Security
+
+- **The install script closes the settings file on Linux** (#249). `/etc/alephgrid/alephgrid.env` can hold
+  secrets, and every user of the server could read it. Now only root can. Run the script again to close
+  an existing file. If other people use that server, change the secrets that were in it.
+
+### Fixed
+
+- **Running the install script again keeps your settings on Linux** (#248). It wrote the settings file new
+  from the options of that run, and lines added by hand were lost. Now it changes only the settings you
+  name with an option, and says which.
+
 ## 0.6.0 - 2026-12-27
 
 This release fills in the everyday spreadsheet tools: pivot tables on a sheet, printing, what-if
