@@ -36,6 +36,7 @@ class Bench {
     this.dir = fs.mkdtempSync(path.join(WORK, "run-"));
     this.server = new Server({ bin: o.bin, port: o.port, memory: o.memory, dataDir: path.join(this.dir, "data"), log: path.join(this.dir, "server.log") });
     this.workbook = null;
+    this.checks = { exports: 0, export_ms: 0 }; // the untimed exports that check whole views
   }
 
   http(...a) {
@@ -71,10 +72,13 @@ class Bench {
    */
   async wholeView(change = {}, workbook = this.workbook) {
     const file = path.join(this.dir, "view.csv");
+    const t = now();
     await this.export(workbook, "csv", file, spec(change));
     const count = (await scan(file)).rows;
     const got = await scan(file, places(count).map(([, at]) => at));
     fs.rmSync(file);
+    this.checks.exports++;
+    this.checks.export_ms += Math.round(now() - t);
     return got;
   }
 
@@ -716,7 +720,7 @@ async function main(o) {
       }
     }
     await b.server.stop(); // fails when the server has gone by itself
-    b.results.mark("_end", { failed: b.results.failed });
+    b.results.mark("_end", { failed: b.results.failed, checks: b.checks });
     failed = b.results.failed;
   } finally {
     await b.server.stop().catch((e) => console.error(e.message));
