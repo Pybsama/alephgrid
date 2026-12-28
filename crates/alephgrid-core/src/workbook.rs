@@ -189,6 +189,9 @@ pub struct Reader {
 /// For measuring only (`tools/bench/README.md`): with `ALEPHGRID_SQL_PROFILE` set, the engine
 /// prints every statement of this connection with its plan and times. Values in the SQL
 /// are printed too, so no build that people use has this feature.
+#[cfg(all(feature = "sql-profile", not(debug_assertions)))]
+compile_error!("the `sql-profile` feature prints the values in every statement: it is for debug builds only and must not be built into a release");
+
 #[cfg(feature = "sql-profile")]
 fn profile_statements(conn: &Connection) -> Result<()> {
     if std::env::var_os("ALEPHGRID_SQL_PROFILE").is_some() {
