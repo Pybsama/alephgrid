@@ -199,8 +199,21 @@ sh tools/install.sh --version 0.6.0 --dry-run            # print every step, cha
 
 Options: `--auth`, `--host`, `--port`, `--public-url`, `--data-dir`, `--backup-dir`,
 `--backup-every` (`off` for none), `--backup-keep`, `--prefix`, `--user`, `--no-service`.
-Run it again with a newer `--version` to upgrade: it replaces the binary and restarts the
-service.
+
+**Upgrade with the script.** Run it again with a newer `--version`. It replaces the binary. Then:
+
+- **Linux:** it keeps `/etc/alephgrid/alephgrid.env`, with your comments and the lines you added. An
+  option you give changes only its own setting, or adds it if it is missing. `--backup-every off`
+  and `--public-url ""` remove theirs. The script says which settings it changed. The unit file is
+  written new, so give `--user` and `--prefix` again if you used them. The service is restarted.
+- **macOS:** the settings are in the plist, which is written new from the options of this run. Give
+  all your options again. The service is restarted.
+
+**The settings file** on Linux can hold secrets, so only root can read it (owner root, mode 600).
+systemd reads it as root before it starts the service as `alephgrid`. If the file was open to other
+users, as versions up to 0.6.0 left it, running the script again closes it and says so. If other
+people use that server, change the secrets that were in it. Edit it with
+`sudoedit /etc/alephgrid/alephgrid.env`, one setting on each line, and restart the service.
 
 The script refuses a download whose SHA-256 does not match, or a binary that reports another
 version; nothing from the archive runs before the check. It expects these release artifacts
