@@ -186,6 +186,20 @@ pub struct Reader {
     pub(crate) hiding: std::cell::Cell<crate::sheetlocks::Hiding>,
 }
 
+/// For measuring only (`tools/bench/README.md`): with `ALEPHGRID_SQL_PROFILE` set, the engine
+/// prints every statement of this connection with its plan and times. Values in the SQL
+/// are printed too, so no build that people use has this feature.
+#[cfg(all(feature = "sql-profile", not(debug_assertions)))]
+compile_error!("the `sql-profile` feature prints the values in every statement: it is for debug builds only and must not be built into a release");
+
+#[cfg(feature = "sql-profile")]
+fn profile_statements(conn: &Connection) -> Result<()> {
+    if std::env::var_os("ALEPHGRID_SQL_PROFILE").is_some() {
+        conn.execute_batch("SET enable_profiling = 'json'; SET profiling_coverage = 'ALL';")?;
+    }
+    Ok(())
+}
+
 impl Workbook {
     /// Open a workbook file, migrating it from an older format if needed (see
     /// `storage.rs`). Fails for files written by a newer format.
@@ -198,6 +212,8 @@ impl Workbook {
     /// (SEC.01). The server opens every workbook this way.
     pub fn open_locked(path: &Path, lock: &storage::Lockdown) -> Result<Workbook> {
         let (conn, report) = storage::open_with(path, Some(lock))?;
+        #[cfg(feature = "sql-profile")]
+        profile_statements(&conn)?;
         Self::init(conn, report)
     }
 
@@ -236,6 +252,8 @@ impl Workbook {
     /// A new reader connection sharing this workbook's views.
     pub fn reader(&self) -> Result<Reader> {
         let conn = self.conn.try_clone()?;
+        #[cfg(feature = "sql-profile")]
+        profile_statements(&conn)?;
         let _ = conn.execute_batch("SET TimeZone = 'UTC';");
         conn.set_query_progress_tracking(true)?;
         Ok(Reader { conn, shared: self.shared.clone(), hiding: Default::default() })
