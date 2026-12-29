@@ -6,6 +6,16 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Fixed
+
+- **A copy made while a change was running could be incomplete or empty** (#166). This could happen to a
+  duplicated workbook, a named version and a backup, scheduled backups too, in 0.6.0 and earlier.
+  The change could also report "commit failed" although it was saved. A copy is now complete before
+  anything uses it, and a change that runs meanwhile does not touch it. Open the duplicates and versions
+  that matter to you, and make a new backup. `alephgrid backup verify DIR --deep` finds such a copy in
+  an old backup. The check without `--deep` does not.
+- Two copies of one workbook that start in the same millisecond no longer fail.
+
 ### New: a plugin for agents
 
 - **A plugin for Claude Code** connects your own Alephgrid and the public documentation server, and adds

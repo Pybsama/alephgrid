@@ -911,3 +911,6 @@ Results (`--out`, default `bench-results/<time>`):
 A smoke run checks that the tool and the server work; its numbers are not capacity figures.
 Published capacity limits (9.05, 9.15) need full runs of a release build on a dedicated
 machine, recorded here with their `summary.json`. None are published yet.
+
+`tools/agent-bench` measures something else: what an AI agent gains from the MCP tools, against the
+same agent with the data file. See its [README](../tools/agent-bench/README.md).
