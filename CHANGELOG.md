@@ -6,6 +6,12 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Security
+
+- **The install script closes the settings file on Linux** (#249). `/etc/alephgrid/alephgrid.env` can hold
+  secrets, and every user of the server could read it. Now only root can. Run the script again to close
+  an existing file. If other people use that server, change the secrets that were in it.
+
 ### Fixed
 
 - **A copy made while a change was running could be incomplete or empty** (#166). This could happen to a
@@ -15,6 +21,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   that matter to you, and make a new backup. `alephgrid backup verify DIR --deep` finds such a copy in
   an old backup. The check without `--deep` does not.
 - Two copies of one workbook that start in the same millisecond no longer fail.
+- **Running the install script again keeps your settings on Linux** (#248). It wrote the settings file new
+  from the options of that run, and lines added by hand were lost. Now it changes only the settings you
+  name with an option, and says which.
+- **Upgrading with the install script restarts the service on Linux** (#251). A service that was already
+  running kept the old version until someone restarted it by hand.
 
 ## 0.6.0 - 2026-12-27
 
