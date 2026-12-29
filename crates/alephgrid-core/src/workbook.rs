@@ -2579,39 +2579,60 @@ pub(crate) fn take_back_change(conn: &Connection) {
     }
 }
 
-/// `COPY FROM DATABASE` runs in one transaction, so the copy is one consistent revision.
+/// Names of copies being made: two of one workbook can start in the same millisecond.
+static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn backup_to(conn: &Connection, path: &Path) -> Result<u64> {
+    backup_as(conn, path, &format!("rf_backup_{}", COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// `COPY FROM DATABASE` runs in one transaction, so the copy is one consistent revision.
+///
+/// When this returns, the file holds the whole copy and the engine does not write to it again.
+/// `DETACH` alone does not give that. While another connection's transaction uses the copy, it
+/// returns with the copy still in the `.wal`, and the engine writes the copy out when that
+/// transaction ends, whatever the file is by then; if that fails, so does the transaction (#166).
+/// A transaction uses every attached database once it lists the tables, as changes do. So the
+/// copy is attached hidden, which such lists skip, and written out before it is detached.
+pub(crate) fn backup_as(conn: &Connection, path: &Path, alias: &str) -> Result<u64> {
     if path.exists() {
         bail!("{} already exists", path.display());
     }
-    let alias = format!("rf_backup_{}", storage::now_ms());
-    conn.execute_batch(&format!("ATTACH {} AS {};", lit(&path.to_string_lossy()), ident(&alias)))?;
+    conn.execute_batch(&format!("ATTACH {} AS {} (HIDDEN true);", lit(&path.to_string_lossy()), ident(alias)))?;
     let result = (|| -> Result<u64> {
         conn.execute_batch("BEGIN TRANSACTION;")?;
         let out = (|| -> Result<u64> {
             let revision = storage::revision(conn)?;
             let db: String = conn.query_row("SELECT current_database()", [], |r| r.get(0))?;
             faults::check("backup")?;
-            conn.execute_batch(&format!("COPY FROM DATABASE {} TO {};", ident(&db), ident(&alias)))?;
+            conn.execute_batch(&format!("COPY FROM DATABASE {} TO {};", ident(&db), ident(alias)))?;
             Ok(revision)
         })();
-        match out {
+        let revision = match out {
             Ok(r) => match conn.execute_batch("COMMIT;") {
-                Ok(()) => Ok(r),
+                Ok(()) => r,
                 Err(e) => {
                     let _ = conn.execute_batch("ROLLBACK;");
-                    Err(e.into())
+                    return Err(e.into());
                 }
             },
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK;");
-                Err(e)
+                return Err(e);
             }
-        }
+        };
+        faults::check("backup_copied")?;
+        conn.execute_batch(&format!("CHECKPOINT {};", ident(alias)))?;
+        Ok(revision)
     })();
-    let detached = conn.execute_batch(&format!("DETACH {};", ident(&alias)));
+    let detached = conn.execute_batch(&format!("DETACH {};", ident(alias)));
     let revision = result?;
     detached?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push(".wal");
+    if Path::new(&wal).exists() {
+        bail!("the copy {} is not complete: the engine left a part of it in its log", path.display());
+    }
     if let Ok(f) = std::fs::File::open(path) {
         f.sync_all()?;
     }
